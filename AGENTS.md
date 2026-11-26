@@ -44,9 +44,11 @@ The script underwent significant refactoring to add:
 
 #### Security Considerations
 
-- Linear ticket IDs must be validated with regex `^CHE-[0-9]+$`
+- Linear ticket IDs must be validated with regex `^CHE(V4)?-[0-9]+$`
 - All variables must be properly quoted
 - Error messages should not expose sensitive information
+- The repository is public. Do not commit organization values: repository names, the Linear workspace, Slack links or colleague logins. They go in the git-ignored `.env`. Tests and docs use neutral values (`test/repo`, `example`, `otheruser`)
+- The test suite sets `REPORT_ENV_FILE=/dev/null` and its own `GITHUB_REPOS` and `LINEAR_WORKSPACE`, so the developer's `.env` does not change test results. When you add a required setting, export a test value for it at the top of `test-github-daily-report.sh`
 
 ## Truthfulness Framework
 

@@ -21,6 +21,11 @@ TESTS_FAILED=0
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/lib/date-utils.sh"
 
+# Keep tests independent of the developer's .env
+export REPORT_ENV_FILE=/dev/null
+export GITHUB_REPOS="test/repo"
+export LINEAR_WORKSPACE="example"
+
 # Create test fixtures in a temp dir (avoid polluting repo working tree)
 TEST_TMP_DIR=$(mktemp -d)
 TEST_DATA_DIR="${TEST_TMP_DIR}/test-data"
@@ -590,7 +595,7 @@ test_clipboard_uses_raw_linear_urls() {
 
     if [[ "$clipboard_content" == *$'Pull Requests Created:\n• '* ]] &&
        [[ "$clipboard_content" != *"###"* ]] &&
-       [[ "$clipboard_content" == *"https://linear.app/ventrata/issue/CHEV4-1961"* ]] &&
+       [[ "$clipboard_content" == *"https://linear.app/example/issue/CHEV4-1961"* ]] &&
        [[ "$clipboard_content" != *"[CHEV4-"* ]] &&
        [[ "$clipboard_content" == *"[PR #"* ]] &&
        [[ "$clipboard_content" == *"]("* ]] &&
@@ -615,7 +620,7 @@ test_linear_ticket_link_includes_title() {
     unset LINEAR_API_KEY
     cleanup_mock_gh
 
-    [[ "$clipboard_content" == *"[CHEV4-1961: Mock Linear issue](https://linear.app/ventrata/issue/CHEV4-1961)"* ]]
+    [[ "$clipboard_content" == *"[CHEV4-1961: Mock Linear issue](https://linear.app/example/issue/CHEV4-1961)"* ]]
 }
 
 # Test: Single-repository reports omit the redundant repository slug
@@ -988,15 +993,15 @@ EOF
     unset LINEAR_API_KEY
     local output=$("${SCRIPT_DIR}/github-daily-report.sh" --resolve-linear "2025-07-01" 2>&1 || true)
     local resolved_clipboard=$(cat "$TEST_DATA_DIR/clipboard.txt")
-    local expected_related=$'  related:\n    ◦ [CHE-301](https://linear.app/ventrata/issue/CHE-301)\n    ◦ [CHE-302](https://linear.app/ventrata/issue/CHE-302)'
+    local expected_related=$'  related:\n    ◦ [CHE-301](https://linear.app/example/issue/CHE-301)\n    ◦ [CHE-302](https://linear.app/example/issue/CHE-302)'
 
     local raw_output=$("${SCRIPT_DIR}/github-daily-report.sh" "2025-07-01" 2>&1 || true)
     local raw_clipboard=$(cat "$TEST_DATA_DIR/clipboard.txt")
-    local expected_raw_related=$'  related:\n    ◦ https://linear.app/ventrata/issue/CHE-301\n    ◦ https://linear.app/ventrata/issue/CHE-302'
+    local expected_raw_related=$'  related:\n    ◦ https://linear.app/example/issue/CHE-301\n    ◦ https://linear.app/example/issue/CHE-302'
 
     cleanup_mock_gh
 
-    if [[ "$output" == *"[CHE-300](https://linear.app/ventrata/issue/CHE-300)"* && "$output" == *"$expected_related"* && "$output" == *"merged PR with 2 historical commits"* && "$output" == *"0 commits, 1 merged PR resolutions"* ]] &&
+    if [[ "$output" == *"[CHE-300](https://linear.app/example/issue/CHE-300)"* && "$output" == *"$expected_related"* && "$output" == *"merged PR with 2 historical commits"* && "$output" == *"0 commits, 1 merged PR resolutions"* ]] &&
        [[ "$resolved_clipboard" == *"$expected_related"* ]] &&
        [[ "$raw_output" == *"$expected_raw_related"* ]] &&
        [[ "$raw_clipboard" == *"$expected_raw_related"* ]]; then
@@ -1056,10 +1061,10 @@ EOF
       "nodes": [
         {
           "number": 3277,
-          "title": "Fix widget closing when resuming checkout from a specific page",
+          "title": "fix: close the widget on resume",
           "url": "https://github.com/test/repo/pull/3277",
           "repository": {"nameWithOwner": "test/repo"},
-          "author": {"login": "ollym"},
+          "author": {"login": "otheruser"},
           "headRefName": "fix-widget-closing",
           "mergedBy": {"login": "testuser"}
         }
@@ -1071,7 +1076,7 @@ EOF
     cat > "$TEST_DATA_DIR/merged-pr-view.json" << 'EOF'
 {
   "number": 3277,
-  "title": "Fix widget closing when resuming checkout from a specific page",
+  "title": "fix: close the widget on resume",
   "url": "https://github.com/test/repo/pull/3277",
   "headRefName": "fix-widget-closing",
   "commits": [
@@ -1127,6 +1132,29 @@ EOF
     [ "$result" = "$expected_date" ]
 }
 
+# Test: --full uses GITHUB_REPOS_FULL and --repos overrides both lists
+test_repository_selection() {
+    setup_mock_gh
+    create_mock_data
+
+    export TEST_DATA_DIR
+    export GITHUB_REPOS_FULL="test/full-a test/full-b"
+    export AUTHORED_SEARCH_CALLS_FILE="$TEST_DATA_DIR/repo-selection-calls.txt"
+
+    "${SCRIPT_DIR}/github-daily-report.sh" "2025-07-01" >/dev/null 2>&1 || true
+    local default_calls=$(cat "$AUTHORED_SEARCH_CALLS_FILE"); rm -f "$AUTHORED_SEARCH_CALLS_FILE"
+    "${SCRIPT_DIR}/github-daily-report.sh" "2025-07-01" --full >/dev/null 2>&1 || true
+    local full_calls=$(cat "$AUTHORED_SEARCH_CALLS_FILE"); rm -f "$AUTHORED_SEARCH_CALLS_FILE"
+    "${SCRIPT_DIR}/github-daily-report.sh" "2025-07-01" --full --repos="test/cli" >/dev/null 2>&1 || true
+    local cli_calls=$(cat "$AUTHORED_SEARCH_CALLS_FILE")
+
+    cleanup_mock_gh
+
+    [[ "$default_calls" == *"--repo test/repo "* && "$default_calls" != *"full-a"* ]] &&
+    [[ "$full_calls" == *"--repo test/full-a "* && "$full_calls" == *"--repo test/full-b "* && "$full_calls" != *"test/repo "* ]] &&
+    [[ "$cli_calls" == *"--repo test/cli "* && "$cli_calls" != *"full-a"* ]]
+}
+
 # Main test execution
 echo -e "${BLUE}Running GitHub Daily Report Tests${NC}"
 echo "================================="
@@ -1157,6 +1185,7 @@ run_test "Same branch names stay separate per repository" test_same_branch_name_
 run_test "Seen branch deduplication is repository-aware" test_pr_seen_branch_does_not_hide_other_repo_branch
 run_test "Merged PR fallback includes resolved subtasks" test_merged_pr_commit_fallback_includes_subtasks
 run_test "Merged-by fallback includes foreign-authored PRs" test_merged_by_user_includes_foreign_authored_pr
+run_test "Repository selection with --full and --repos" test_repository_selection
 
 # Summary
 echo

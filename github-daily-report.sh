@@ -20,10 +20,16 @@ NC='\033[0m' # No Color
 
 # Parse optional Linear resolution flag and date argument (default to previous working day)
 RESOLVE_LINEAR=false
+USE_FULL_REPOS=false
+CLI_REPOS=""
 RAW_DATE=""
 for argument in "$@"; do
     if [ "$argument" = "--resolve-linear" ]; then
         RESOLVE_LINEAR=true
+    elif [ "$argument" = "--full" ]; then
+        USE_FULL_REPOS=true
+    elif [[ "$argument" == --repos=* ]]; then
+        CLI_REPOS="${argument#--repos=}"
     elif [ -z "$RAW_DATE" ]; then
         RAW_DATE="$argument"
     fi
@@ -55,13 +61,40 @@ fi
 echo -e "${BLUE}GitHub Activity Report for ${DATE_LABEL}${NC}"
 echo "================================================"
 
-# Configuration
-# Set GITHUB_REPOS environment variable as a space-separated list of repos
-# Example: export GITHUB_REPOS="ventrata/checkout-frontend ventrata/web-builder"
-if [ -z "$GITHUB_REPOS" ]; then
-    # Default repositories if not specified
-    GITHUB_REPOS="ventrata/checkout-frontend ventrata/checkout-v4 ventrata/web-builder ventrata/FE-interview-v1 ventrata/FE-interview-questions ventrata/frontend-inspector"
+# Configuration: variables already set in the environment win over the .env file
+REPORT_ENV_FILE="${REPORT_ENV_FILE:-${SCRIPT_DIR}/.env}"
+if [ -f "$REPORT_ENV_FILE" ]; then
+    while IFS='=' read -r env_key env_value || [ -n "$env_key" ]; do
+        env_key="${env_key#export }"
+        case "$env_key" in ''|\#*) continue ;; esac
+        env_value="${env_value%\"}"
+        env_value="${env_value#\"}"
+        if [ -z "${!env_key+x}" ]; then
+            export "$env_key=$env_value"
+        fi
+    done < "$REPORT_ENV_FILE"
 fi
+
+if [ -n "$CLI_REPOS" ]; then
+    GITHUB_REPOS="$CLI_REPOS"
+elif [ "$USE_FULL_REPOS" = true ]; then
+    if [ -z "$GITHUB_REPOS_FULL" ]; then
+        echo -e "${RED}Error: --full needs GITHUB_REPOS_FULL. Set it in .env (see .env.example).${NC}" >&2
+        exit 1
+    fi
+    GITHUB_REPOS="$GITHUB_REPOS_FULL"
+fi
+
+if [ -z "$GITHUB_REPOS" ]; then
+    echo -e "${RED}Error: No repositories configured. Set GITHUB_REPOS in .env (see .env.example) or pass --repos=\"owner/repo ...\".${NC}" >&2
+    exit 1
+fi
+
+if [ -z "$LINEAR_WORKSPACE" ]; then
+    echo -e "${RED}Error: LINEAR_WORKSPACE is not set. Set it in .env (see .env.example).${NC}" >&2
+    exit 1
+fi
+echo -e "${PURPLE}Repositories: ${GITHUB_REPOS}${NC}"
 
 # Lookback period in days (default: 3)
 LOOKBACK_DAYS="${LOOKBACK_DAYS:-3}"
@@ -221,7 +254,7 @@ get_linear_task_title() {
 
 format_linear_ticket() {
     local ticket_id="$1"
-    local linear_url="https://linear.app/ventrata/issue/${ticket_id}"
+    local linear_url="https://linear.app/${LINEAR_WORKSPACE}/issue/${ticket_id}"
     local linear_title
 
     if [ "$RESOLVE_LINEAR" != true ]; then

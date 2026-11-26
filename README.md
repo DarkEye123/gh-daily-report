@@ -56,6 +56,18 @@ Run for a specific day:
 ./github-daily-report.sh 2025-06-18
 ```
 
+Report on all repositories in `GITHUB_REPOS_FULL`:
+
+```bash
+./github-daily-report.sh --full
+```
+
+Report on other repositories for one run:
+
+```bash
+./github-daily-report.sh --repos="owner/repo-a owner/repo-b"
+```
+
 Resolve Linear tickets into the previous Markdown format:
 
 ```bash
@@ -94,23 +106,33 @@ Examples:
 
 ## Configuration
 
-### `GITHUB_REPOS`
-
-Space-separated repository list. If unset, the script uses:
-
-- `ventrata/checkout-frontend`
-- `ventrata/checkout-v4`
-- `ventrata/web-builder`
-- `ventrata/FE-interview-v1`
-- `ventrata/FE-interview-questions`
-- `ventrata/frontend-inspector`
-
-Example:
+Put your settings in a `.env` file next to the script. Copy `.env.example` to start. Git ignores `.env`, so your repository names and keys stay local. A variable that is already set in the shell wins over the `.env` file.
 
 ```bash
-export GITHUB_REPOS="owner/repo1 owner/repo2"
-./github-daily-report.sh
+cp .env.example .env
 ```
+
+### `GITHUB_REPOS`
+
+Space-separated repository list for a normal report. Required, unless you pass `--repos`.
+
+### `GITHUB_REPOS_FULL`
+
+Space-separated repository list for a report with `--full`. Required only for `--full`.
+
+### Repository selection
+
+The script uses the first match:
+
+1. `--repos="owner/repo-a owner/repo-b"`
+2. `GITHUB_REPOS_FULL` with `--full`
+3. `GITHUB_REPOS`
+
+The report header shows the repositories of the run.
+
+### `LINEAR_WORKSPACE`
+
+The Linear workspace slug for ticket URLs, as in `https://linear.app/<workspace>/issue/ABC-1`. Required.
 
 ### `LOOKBACK_DAYS`
 
@@ -123,7 +145,7 @@ export LOOKBACK_DAYS=7
 
 ### `LINEAR_API_KEY`
 
-With `--resolve-linear`, the script queries the Linear GraphQL API for issue titles. Without that flag, it emits raw Linear URLs and does not call the Linear API. Ticket IDs must match `^CHE-[0-9]+$`.
+With `--resolve-linear`, the script queries the Linear GraphQL API for issue titles. Without that flag, it emits raw Linear URLs and does not call the Linear API. Ticket IDs must match `^CHE(V4)?-[0-9]+$`.
 
 ```bash
 export LINEAR_API_KEY="your-linear-api-key"
@@ -145,15 +167,15 @@ Typical output:
 Date: 2025-07-01
 
 Pull Requests Created:
-• https://linear.app/ventrata/issue/CHE-123 - feat: add new feature [PR #123](https://github.com/test/repo/pull/123)
+• https://linear.app/example/issue/CHE-123 - feat: add new feature [PR #123](https://github.com/test/repo/pull/123)
 
 Code Reviews & Comments:
 • [PR #125: chore: update deps](https://github.com/test/repo/pull/125) by @otheruser
 
 Commits, Merges, Resolutions:
-• https://linear.app/ventrata/issue/CHE-1961 - development on `feature/main-task` (2 commits) [PR #124](https://github.com/test/repo/pull/124)
+• https://linear.app/example/issue/CHE-1961 - development on `feature/main-task` (2 commits) [PR #124](https://github.com/test/repo/pull/124)
   related:
-    ◦ https://linear.app/ventrata/issue/CHE-123
+    ◦ https://linear.app/example/issue/CHE-123
 ```
 
 The terminal and the clipboard get the same report text. See [Slack and Geekbot Formatting](#slack-and-geekbot-formatting) for the reason of this format.
@@ -219,4 +241,4 @@ Run the test suite with:
 - The script uses `gh api user` to identify the current GitHub user
 - There is no built-in `--help` flag
 - Clipboard copy happens only when `pbcopy` is installed and the report is non-empty
-- Linear URLs are generated against `https://linear.app/ventrata/issue/<ticket-id>`
+- Linear URLs are generated against `https://linear.app/<LINEAR_WORKSPACE>/issue/<ticket-id>`
