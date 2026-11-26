@@ -891,7 +891,7 @@ REPORT_CONTENT=""
 # Process authored PRs
 authored_count=$(jq 'length' "$TEMP_DIR/authored.json")
 if [ "$authored_count" -gt 0 ]; then
-    REPORT_CONTENT+="### Pull Requests Created\n"
+    REPORT_CONTENT+="Pull Requests Created:\n"
     
     # Process authored PRs without subshell to preserve variable changes
     authored_lines=$(jq -c '.[]' "$TEMP_DIR/authored.json")
@@ -912,7 +912,7 @@ if [ "$authored_count" -gt 0 ]; then
         fi
         
         output=$(process_pr "$pr_json" "impl")
-        REPORT_CONTENT+="- $output\n"
+        REPORT_CONTENT+="• $output\n"
     done <<< "$authored_lines"
     REPORT_CONTENT+="\n"
 fi
@@ -949,13 +949,13 @@ if [ "$review_count" -gt 0 ]; then
         fi
         
         output=$(process_pr "$pr_json" "code-review")
-        REVIEW_SECTION+="- $output\n"
+        REVIEW_SECTION+="• $output\n"
         review_displayed=$((review_displayed + 1))
     done <<< "$review_lines"
     
     # Only add section if we have reviews to display
     if [ "$review_displayed" -gt 0 ]; then
-        REPORT_CONTENT+="### Code Reviews & Comments\n"
+        REPORT_CONTENT+="Code Reviews & Comments:\n"
         REPORT_CONTENT+="$REVIEW_SECTION"
         REPORT_CONTENT+="\n"
     fi
@@ -1093,7 +1093,7 @@ if [ "$commit_display_count" -gt 0 ]; then
         else
             # Commit without branch - process individually
             output=$(process_commit "$commit_json")
-            COMMITS_SECTION+="- $output\n"
+            COMMITS_SECTION+="• $output\n"
             displayed_branches=$((displayed_branches + 1))
         fi
     done <<< "$commit_lines"
@@ -1158,7 +1158,7 @@ if [ "$commit_display_count" -gt 0 ]; then
             IFS=','
             for related_ticket in $additional_tickets; do
                 [ -z "$related_ticket" ] && continue
-                related_links+="\n    - $(format_linear_ticket "$related_ticket")"
+                related_links+="\n    ◦ $(format_linear_ticket "$related_ticket")"
             done
             IFS="$old_ifs"
 
@@ -1167,28 +1167,20 @@ if [ "$commit_display_count" -gt 0 ]; then
             fi
         fi
         
-        COMMITS_SECTION+="- ${base_msg}\n"
+        COMMITS_SECTION+="• ${base_msg}\n"
         displayed_branches=$((displayed_branches + 1))
     done <<< "${BRANCH_GROUPS//\#/$'\n'}"
     
     # Only add section if we have commits to display
     if [ "$displayed_branches" -gt 0 ]; then
-        REPORT_CONTENT+="### Commits, Merges, Resolutions\n"
+        REPORT_CONTENT+="Commits, Merges, Resolutions:\n"
         REPORT_CONTENT+="$COMMITS_SECTION"
         REPORT_CONTENT+="\n"
     fi
 fi
 
-# Display the report content to terminal with colors
 if [ -n "$REPORT_CONTENT" ]; then
-    # Split content by lines and colorize section headers
-    while IFS= read -r line; do
-        if [[ "$line" == "### "* ]]; then
-            echo -e "${BLUE}$line${NC}"
-        else
-            echo "$line"
-        fi
-    done <<< "${REPORT_CONTENT%$'\n'}"  # Remove trailing newline
+    echo -e "${REPORT_CONTENT%\\n}"
 fi
 
 # Summary

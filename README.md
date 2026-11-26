@@ -132,37 +132,59 @@ export LINEAR_API_KEY="your-linear-api-key"
 
 ## Output Structure
 
-The generated markdown report can contain up to three sections:
+The report can contain up to three sections:
 
-- `### Pull Requests Created`
-- `### Code Reviews & Comments`
-- `### Commits, Merges, Resolutions`
+- `Pull Requests Created:`
+- `Code Reviews & Comments:`
+- `Commits, Merges, Resolutions:`
 
 Typical output:
 
-```markdown
+```text
 ## Daily GitHub Activity Summary
-
 Date: 2025-07-01
 
-### Pull Requests Created
+Pull Requests Created:
+• https://linear.app/ventrata/issue/CHE-123 - feat: add new feature [PR #123](https://github.com/test/repo/pull/123)
 
-- https://linear.app/ventrata/issue/CHE-123 - feat: add new feature [PR #123](https://github.com/test/repo/pull/123)
+Code Reviews & Comments:
+• [PR #125: chore: update deps](https://github.com/test/repo/pull/125) by @otheruser
 
-### Code Reviews & Comments
-
-- [PR #125: chore: update deps](https://github.com/test/repo/pull/125) by @otheruser
-
-### Commits, Merges, Resolutions
-
-- https://linear.app/ventrata/issue/CHE-1961 - development on `feature/main-task` (also: https://linear.app/ventrata/issue/CHE-123) [PR #124](https://github.com/test/repo/pull/124)
+Commits, Merges, Resolutions:
+• https://linear.app/ventrata/issue/CHE-1961 - development on `feature/main-task` (2 commits) [PR #124](https://github.com/test/repo/pull/124)
+  related:
+    ◦ https://linear.app/ventrata/issue/CHE-123
 ```
+
+The terminal and the clipboard get the same report text. See [Slack and Geekbot Formatting](#slack-and-geekbot-formatting) for the reason of this format.
 
 Use `--resolve-linear` to restore Markdown ticket links. When `LINEAR_API_KEY` is set, those links include the Linear issue title.
 
-## Slack Formatting
+## Slack and Geekbot Formatting
 
-The report is copied as markdown so it can be pasted into Slack. If Slack does not automatically offer to apply formatting after paste, use Slack's markdown formatting shortcut while the pasted message is focused:
+The report is for the Geekbot standup in Slack. Geekbot asks the standup questions in a Slack DM. You paste the report as the answer. Then Geekbot posts all answers to the standup channel.
+
+The report uses plain text, so that Slack and Geekbot keep the line breaks:
+
+- Section headers are plain lines that end with a colon.
+- Bullets are literal `•` and `◦` characters, not markdown `-` lists.
+- Links stay as markdown links. Slack converts them when you paste.
+
+### Why not markdown lists
+
+Slack converts a pasted markdown list into a separate list block. When Geekbot posts the answer to the channel, it joins these blocks with a space, not with a line break. The result is one long line, for example:
+
+```text
+### Pull Requests Created • PR #100 … PR #102 ### Code Reviews & Comments • …
+```
+
+The lines in one list stay correct. Only the breaks between the blocks are lost. A paste directly into a Slack channel shows correctly, because Slack itself renders the blocks. Literal bullets do not make list blocks, so the report stays one block.
+
+We saw this in November 2026. Reports with markdown lists posted correctly in October 2026. Thus Slack or Geekbot changed this behavior between these dates.
+
+### Markdown links
+
+If Slack does not automatically offer to apply formatting after paste, use Slack's markdown formatting shortcut while the pasted message is focused:
 
 - macOS: `Cmd` + `Shift` + `F`
 - Windows/Linux: `Ctrl` + `Shift` + `F`

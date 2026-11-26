@@ -537,7 +537,7 @@ EOF
     unset AUTHORED_SEARCH_CALLS_FILE
     cleanup_mock_gh
 
-    if [[ "$output" == *"### Pull Requests Created"* ]] &&
+    if [[ "$output" == *"Pull Requests Created:"* ]] &&
        [[ "$output" == *"PR #301"* ]] &&
        [[ "$output" == *"PR #302"* ]] &&
        [[ "$search_calls" == *"--repo test/repo-a"* ]] &&
@@ -588,13 +588,12 @@ test_clipboard_uses_raw_linear_urls() {
     unset CURL_CALLS_FILE
     cleanup_mock_gh
 
-    if [[ "$clipboard_content" == *"### Pull Requests Created"* ]] &&
-       [[ "$clipboard_content" == *"- "* ]] &&
+    if [[ "$clipboard_content" == *$'Pull Requests Created:\n• '* ]] &&
+       [[ "$clipboard_content" != *"###"* ]] &&
        [[ "$clipboard_content" == *"https://linear.app/ventrata/issue/CHEV4-1961"* ]] &&
        [[ "$clipboard_content" != *"[CHEV4-"* ]] &&
        [[ "$clipboard_content" == *"[PR #"* ]] &&
        [[ "$clipboard_content" == *"]("* ]] &&
-       [[ "$clipboard_content" != *"•"* ]] &&
        [[ ! -e "$TEST_DATA_DIR/curl-calls.txt" ]]; then
         return 0
     else
@@ -989,11 +988,11 @@ EOF
     unset LINEAR_API_KEY
     local output=$("${SCRIPT_DIR}/github-daily-report.sh" --resolve-linear "2025-07-01" 2>&1 || true)
     local resolved_clipboard=$(cat "$TEST_DATA_DIR/clipboard.txt")
-    local expected_related=$'  related:\n    - [CHE-301](https://linear.app/ventrata/issue/CHE-301)\n    - [CHE-302](https://linear.app/ventrata/issue/CHE-302)'
+    local expected_related=$'  related:\n    ◦ [CHE-301](https://linear.app/ventrata/issue/CHE-301)\n    ◦ [CHE-302](https://linear.app/ventrata/issue/CHE-302)'
 
     local raw_output=$("${SCRIPT_DIR}/github-daily-report.sh" "2025-07-01" 2>&1 || true)
     local raw_clipboard=$(cat "$TEST_DATA_DIR/clipboard.txt")
-    local expected_raw_related=$'  related:\n    - https://linear.app/ventrata/issue/CHE-301\n    - https://linear.app/ventrata/issue/CHE-302'
+    local expected_raw_related=$'  related:\n    ◦ https://linear.app/ventrata/issue/CHE-301\n    ◦ https://linear.app/ventrata/issue/CHE-302'
 
     cleanup_mock_gh
 
