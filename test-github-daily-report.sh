@@ -126,7 +126,7 @@ if [ "$1" = "api" ] && [ "$2" = "graphql" ]; then
         else
             cat "$TEST_DATA_DIR/branches.json"
         fi
-    elif [[ "$*" == *"history(first: 50"* ]]; then
+    elif [[ "$*" == *"history(first: 100"* ]]; then
         if [ -n "$repo_name" ] && [ -f "$TEST_DATA_DIR/commits-by-branch-${repo_name}.json" ]; then
             cat "$TEST_DATA_DIR/commits-by-branch-${repo_name}.json"
         else
@@ -433,6 +433,17 @@ EOF
                     }
                   ]
                 }
+              },
+              {
+                "oid": "old456rebased",
+                "message": "chore: rebased commit authored earlier",
+                "author": {
+                  "name": "Test User",
+                  "email": "test@example.com",
+                  "user": {"login": "testuser"}
+                },
+                "authoredDate": "2025-06-20T10:00:00Z",
+                "associatedPullRequests": {"nodes": []}
               }
             ]
           }
@@ -573,6 +584,24 @@ test_commit_subtask_ticket_visible() {
         return 0
     else
         echo "Expected CHEV4-1961 from commit message to appear in report output" >&2
+        return 1
+    fi
+}
+
+# Test: Branch commits are filtered by author date, because a rebase moves the commit date
+test_branch_commits_filtered_by_authored_date() {
+    setup_mock_gh
+    create_mock_data
+    export TEST_DATA_DIR
+
+    local output=$("${SCRIPT_DIR}/github-daily-report.sh" "2025-07-01" 2>&1 || true)
+
+    cleanup_mock_gh
+
+    if [[ "$output" == *"reviewed/commented, 2 commits"* ]]; then
+        return 0
+    else
+        echo "Expected only commits authored on 2025-07-01 in report output" >&2
         return 1
     fi
 }
@@ -1178,6 +1207,7 @@ run_test "Empty date defaults to previous working day" test_empty_date_default
 run_test "PR deduplication across sections" test_deduplication
 run_test "Authored PRs are collected per repository" test_authored_prs_are_collected_per_repository
 run_test "Commit subtask ticket appears from commit message" test_commit_subtask_ticket_visible
+run_test "Branch commits filtered by author date" test_branch_commits_filtered_by_authored_date
 run_test "Clipboard uses raw Linear URLs" test_clipboard_uses_raw_linear_urls
 run_test "Linear ticket links include issue titles" test_linear_ticket_link_includes_title
 run_test "Single-repository branch summary omits repository slug" test_single_repository_branch_summary_omits_repository_slug

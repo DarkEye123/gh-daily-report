@@ -544,14 +544,17 @@ query($owner: String!, $name: String!, $cursor: String) {
 }
 EOF
 
+# history since/until filter on the commit date, which a rebase moves to the rebase day.
+# Query everything committed since the range start and filter on authoredDate in jq instead.
+# ponytail: first 100 only, so very old report dates on busy branches can miss commits; paginate if that matters.
 IFS='' read -r -d '' COMMITS_BY_BRANCH_QUERY <<'EOF' || true
-query($owner: String!, $name: String!, $branch: String!, $since: GitTimestamp!, $until: GitTimestamp!) {
+query($owner: String!, $name: String!, $branch: String!, $since: GitTimestamp!) {
   repository(owner: $owner, name: $name) {
     ref(qualifiedName: $branch) {
       name
       target {
         ... on Commit {
-          history(first: 50, since: $since, until: $until) {
+          history(first: 100, since: $since) {
             nodes {
               oid
               message
@@ -639,8 +642,7 @@ for repo in $GITHUB_REPOS; do
                     -F owner="$owner" \
                     -F name="$name" \
                     -F branch="$branch_ref" \
-                    -F since="$START_OF_RANGE" \
-                    -F until="$END_OF_RANGE" 2>/dev/null); then
+                    -F since="$START_OF_RANGE" 2>/dev/null); then
                     echo -e "${YELLOW}      ⚠️  Failed to load commits for ${repo}:${branch_name}.${NC}" >&2
                     continue
                 fi
@@ -658,8 +660,11 @@ for repo in $GITHUB_REPOS; do
                   --arg user_login "$CURRENT_USER" \
                   --arg user_name "$CURRENT_USER_NAME" \
                   --arg repo "$repo" \
-                  --arg branch "$branch_name" '
+                  --arg branch "$branch_name" \
+                  --arg start "$START_OF_RANGE" \
+                  --arg end "$END_OF_RANGE" '
                   [.data.repository.ref.target.history.nodes[]? // empty |
+                   select(.authoredDate >= $start and .authoredDate <= $end) |
                    select(
                      (.author.user.login // "") == $user_login or
                      (.author.name // "") == $user_login or
