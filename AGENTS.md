@@ -41,6 +41,8 @@ The script underwent significant refactoring to add:
 - Commit ticket extraction prefers commit text before PR title or branch name
 - Historical authored commits from merged PRs are used as a fallback source for resolved subtasks
 - Commit summaries can still be shown when they introduce additional Linear ticket context
+- Commit discovery must list all branches. The GitHub `refs` order `TAG_COMMIT_DATE` does not sort branches by commit date, so you cannot stop at the first old branch
+- The per-branch commit queries run in parallel, in batches of 8. Each job writes only its own payload file. Merge the payloads into `commits.json` one at a time after the `wait`, because that merge is a read-modify-write step
 
 #### Security Considerations
 

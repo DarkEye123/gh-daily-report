@@ -532,7 +532,7 @@ echo "[]" > "$TEMP_DIR/commits.json"
 IFS='' read -r -d '' BRANCHES_QUERY <<'EOF' || true
 query($owner: String!, $name: String!, $cursor: String) {
   repository(owner: $owner, name: $name) {
-    refs(refPrefix: "refs/heads/", first: 50, after: $cursor, orderBy: {field: ALPHABETICAL, direction: ASC}) {
+    refs(refPrefix: "refs/heads/", first: 100, after: $cursor, orderBy: {field: ALPHABETICAL, direction: ASC}) {
       pageInfo {
         hasNextPage
         endCursor
@@ -591,7 +591,9 @@ query($owner: String!, $name: String!, $branch: String!, $since: GitTimestamp!) 
 }
 EOF
 
-# Search for commits in each repository
+# Search for commits in each repository: list branches, fetch their commits in parallel, then filter them in order
+: > "$TEMP_DIR/branch_fetches.tsv"
+branch_fetch_count=0
 for repo in $GITHUB_REPOS; do
     owner="$(echo "$repo" | cut -d'/' -f1)"
     name="$(echo "$repo" | cut -d'/' -f2)"
@@ -642,49 +644,21 @@ for repo in $GITHUB_REPOS; do
                     continue
                 fi
 
-                branch_ref="refs/heads/${branch_name}"
-
-                if ! commit_payload=$(gh api graphql \
-                    -f query="$COMMITS_BY_BRANCH_QUERY" \
-                    -F owner="$owner" \
-                    -F name="$name" \
-                    -F branch="$branch_ref" \
-                    -F since="$START_OF_RANGE" 2>/dev/null); then
-                    echo -e "${YELLOW}      ⚠️  Failed to load commits for ${repo}:${branch_name}.${NC}" >&2
-                    continue
-                fi
-
-                if [ -z "$commit_payload" ]; then
-                    continue
-                fi
-
-                if echo "$commit_payload" | jq -e '.errors' >/dev/null 2>&1; then
-                    echo -e "${YELLOW}      ⚠️  GraphQL error on ${repo}:${branch_name}; skipping branch.${NC}" >&2
-                    continue
-                fi
-
-                filtered_commits=$(echo "$commit_payload" | jq \
-                  --arg user_login "$CURRENT_USER" \
-                  --arg user_name "$CURRENT_USER_NAME" \
-                  --arg repo "$repo" \
-                  --arg branch "$branch_name" \
-                  --arg start "$START_OF_RANGE" \
-                  --arg end "$END_OF_RANGE" '
-                  [.data.repository.ref.target.history.nodes[]? // empty |
-                   select(.authoredDate >= $start and .authoredDate <= $end) |
-                   select(
-                     (.author.user.login // "") == $user_login or
-                     (.author.name // "") == $user_login or
-                     ($user_name != "" and (.author.name // "") == $user_name)
-                   ) |
-                   . + {repository: $repo, branchName: $branch, source: "daily_commit"}]' 2>/dev/null || echo "[]")
-
-                if [ -n "$filtered_commits" ] && [ "$filtered_commits" != "[]" ]; then
-                    jq --argjson new_commits "$filtered_commits" '
-                      . as $existing |
-                      ($existing + $new_commits) |
-                      unique_by(.oid)
-                    ' "$TEMP_DIR/commits.json" > "$TEMP_DIR/temp.json" && mv "$TEMP_DIR/temp.json" "$TEMP_DIR/commits.json"
+                branch_fetch_count=$((branch_fetch_count + 1))
+                branch_payload_file="$TEMP_DIR/branch_commits_${branch_fetch_count}.json"
+                printf '%s\t%s\t%s\n' "$branch_payload_file" "$repo" "$branch_name" >> "$TEMP_DIR/branch_fetches.tsv"
+                (
+                    gh api graphql \
+                        -f query="$COMMITS_BY_BRANCH_QUERY" \
+                        -F owner="$owner" \
+                        -F name="$name" \
+                        -F branch="refs/heads/${branch_name}" \
+                        -F since="$START_OF_RANGE" > "$branch_payload_file" 2>/dev/null \
+                        || touch "${branch_payload_file}.failed"
+                ) &
+                # ponytail: waits for each batch of 8, a job pool would keep 8 running if speed matters more
+                if [ $((branch_fetch_count % 8)) -eq 0 ]; then
+                    wait
                 fi
             done <<< "$branch_names"
         fi
@@ -697,6 +671,48 @@ for repo in $GITHUB_REPOS; do
         fi
     done
 done
+wait
+
+while IFS=$'\t' read -r branch_payload_file repo branch_name; do
+    if [ -f "${branch_payload_file}.failed" ]; then
+        echo -e "${YELLOW}      ⚠️  Failed to load commits for ${repo}:${branch_name}.${NC}" >&2
+        continue
+    fi
+
+    commit_payload=$(cat "$branch_payload_file")
+    if [ -z "$commit_payload" ]; then
+        continue
+    fi
+
+    if echo "$commit_payload" | jq -e '.errors' >/dev/null 2>&1; then
+        echo -e "${YELLOW}      ⚠️  GraphQL error on ${repo}:${branch_name}; skipping branch.${NC}" >&2
+        continue
+    fi
+
+    filtered_commits=$(echo "$commit_payload" | jq \
+      --arg user_login "$CURRENT_USER" \
+      --arg user_name "$CURRENT_USER_NAME" \
+      --arg repo "$repo" \
+      --arg branch "$branch_name" \
+      --arg start "$START_OF_RANGE" \
+      --arg end "$END_OF_RANGE" '
+      [.data.repository.ref.target.history.nodes[]? // empty |
+       select(.authoredDate >= $start and .authoredDate <= $end) |
+       select(
+         (.author.user.login // "") == $user_login or
+         (.author.name // "") == $user_login or
+         ($user_name != "" and (.author.name // "") == $user_name)
+       ) |
+       . + {repository: $repo, branchName: $branch, source: "daily_commit"}]' 2>/dev/null || echo "[]")
+
+    if [ -n "$filtered_commits" ] && [ "$filtered_commits" != "[]" ]; then
+        jq --argjson new_commits "$filtered_commits" '
+          . as $existing |
+          ($existing + $new_commits) |
+          unique_by(.oid)
+        ' "$TEMP_DIR/commits.json" > "$TEMP_DIR/temp.json" && mv "$TEMP_DIR/temp.json" "$TEMP_DIR/commits.json"
+    fi
+done < "$TEMP_DIR/branch_fetches.tsv"
 
 # 5. Fetch commits from PRs you merged during the report range.
 # This preserves resolution/subtask context when source branches are deleted or commits were authored earlier.
