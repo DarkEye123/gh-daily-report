@@ -11,7 +11,7 @@ This repository contains a Bash script that builds a daily GitHub activity summa
 - Falls back to merged PR commit history so resolved subtasks still appear after branch cleanup
 - Deduplicates activity across sections so the same PR is not repeated unnecessarily
 - Extracts `CHE-1234` style Linear ticket IDs from branch names, PR titles, commit headlines, and commit bodies
-- Outputs raw Linear URLs by default; `--resolve-linear` restores Markdown links and can fetch issue titles
+- Outputs plain Linear ticket IDs (for example `CHE-123`) by default. `--linear-urls` outputs full Linear URLs. `--resolve-linear` outputs Markdown links and can fetch issue titles
 - Copies the markdown report to the macOS clipboard when `pbcopy` is available
 
 ## Requirements
@@ -68,7 +68,13 @@ Report on other repositories for one run:
 ./github-daily-report.sh --repos="owner/repo-a owner/repo-b"
 ```
 
-Resolve Linear tickets into the previous Markdown format:
+Output full Linear URLs instead of ticket IDs:
+
+```bash
+./github-daily-report.sh --linear-urls 2025-06-18
+```
+
+Resolve Linear tickets into Markdown links:
 
 ```bash
 ./github-daily-report.sh --resolve-linear 2025-06-18
@@ -132,7 +138,7 @@ The report header shows the repositories of the run.
 
 ### `LINEAR_WORKSPACE`
 
-The Linear workspace slug for ticket URLs, as in `https://linear.app/<workspace>/issue/ABC-1`. Required.
+The Linear workspace slug for ticket URLs, as in `https://linear.app/<workspace>/issue/ABC-1`. Required only with `--linear-urls` or `--resolve-linear`.
 
 ### `LOOKBACK_DAYS`
 
@@ -145,7 +151,7 @@ export LOOKBACK_DAYS=7
 
 ### `LINEAR_API_KEY`
 
-With `--resolve-linear`, the script queries the Linear GraphQL API for issue titles. Without that flag, it emits raw Linear URLs and does not call the Linear API. Ticket IDs must match `^CHE(V4)?-[0-9]+$`.
+With `--resolve-linear`, the script queries the Linear GraphQL API for issue titles. Without that flag, it emits plain ticket IDs and does not call the Linear API. Ticket IDs must match `^CHE(V4)?-[0-9]+$`.
 
 ```bash
 export LINEAR_API_KEY="your-linear-api-key"
@@ -167,20 +173,22 @@ Typical output:
 Date: 2025-07-01
 
 Pull Requests Created:
-• https://linear.app/example/issue/CHE-123 - feat: add new feature [PR #123](https://github.com/test/repo/pull/123)
+• CHE-123 - feat: add new feature [PR #123](https://github.com/test/repo/pull/123)
 
 Code Reviews & Comments:
 • [PR #125: chore: update deps](https://github.com/test/repo/pull/125) by @otheruser
 
 Commits, Merges, Resolutions:
-• https://linear.app/example/issue/CHE-1961 - development on `feature/main-task` (2 commits) [PR #124](https://github.com/test/repo/pull/124)
+• CHE-1961 - development on `feature/main-task` (2 commits) [PR #124](https://github.com/test/repo/pull/124)
   related:
-    ◦ https://linear.app/example/issue/CHE-123
+    ◦ CHE-123
 ```
 
 The terminal and the clipboard get the same report text. See [Slack and Geekbot Formatting](#slack-and-geekbot-formatting) for the reason of this format.
 
-Use `--resolve-linear` to restore Markdown ticket links. When `LINEAR_API_KEY` is set, those links include the Linear issue title.
+Use `--linear-urls` to show full Linear URLs, for example `https://linear.app/example/issue/CHE-123`.
+
+Use `--resolve-linear` to show Markdown ticket links. When `LINEAR_API_KEY` is set, those links include the Linear issue title. When you give both flags, `--resolve-linear` wins.
 
 ## Slack and Geekbot Formatting
 
@@ -241,4 +249,4 @@ Run the test suite with:
 - The script uses `gh api user` to identify the current GitHub user
 - There is no built-in `--help` flag
 - Clipboard copy happens only when `pbcopy` is installed and the report is non-empty
-- Linear URLs are generated against `https://linear.app/<LINEAR_WORKSPACE>/issue/<ticket-id>`
+- With `--linear-urls` or `--resolve-linear`, Linear URLs are generated against `https://linear.app/<LINEAR_WORKSPACE>/issue/<ticket-id>`

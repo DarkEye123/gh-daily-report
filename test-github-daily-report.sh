@@ -606,8 +606,8 @@ test_branch_commits_filtered_by_authored_date() {
     fi
 }
 
-# Test: Clipboard output uses raw Linear URLs without resolving tickets
-test_clipboard_uses_raw_linear_urls() {
+# Test: Clipboard output uses plain Linear ticket IDs without resolving tickets
+test_clipboard_uses_plain_linear_ids() {
     setup_mock_gh
     create_mock_data
 
@@ -624,14 +624,51 @@ test_clipboard_uses_raw_linear_urls() {
 
     if [[ "$clipboard_content" == *$'Pull Requests Created:\n• '* ]] &&
        [[ "$clipboard_content" != *"###"* ]] &&
-       [[ "$clipboard_content" == *"https://linear.app/example/issue/CHEV4-1961"* ]] &&
+       [[ "$clipboard_content" == *"• CHEV4-1961 - "* ]] &&
+       [[ "$clipboard_content" != *"linear.app"* ]] &&
        [[ "$clipboard_content" != *"[CHEV4-"* ]] &&
        [[ "$clipboard_content" == *"[PR #"* ]] &&
        [[ "$clipboard_content" == *"]("* ]] &&
        [[ ! -e "$TEST_DATA_DIR/curl-calls.txt" ]]; then
         return 0
     else
-        echo "Expected clipboard output to use raw Linear URLs without API calls" >&2
+        echo "Expected clipboard output to use plain Linear ticket IDs without API calls" >&2
+        return 1
+    fi
+}
+
+# Test: --linear-urls prints full Linear URLs and needs LINEAR_WORKSPACE, the default does not
+test_linear_urls_flag() {
+    setup_mock_gh
+    create_mock_data
+
+    export TEST_DATA_DIR
+    export LINEAR_API_KEY="test-key"
+    export CURL_CALLS_FILE="$TEST_DATA_DIR/curl-calls.txt"
+
+    "${SCRIPT_DIR}/github-daily-report.sh" "2025-07-01" --linear-urls >/dev/null 2>&1 || true
+    local clipboard_content=$(cat "$TEST_DATA_DIR/clipboard.txt")
+
+    local missing_workspace_status=0
+    local missing_workspace_output
+    missing_workspace_output=$(LINEAR_WORKSPACE="" "${SCRIPT_DIR}/github-daily-report.sh" "2025-07-01" --linear-urls 2>&1) || missing_workspace_status=$?
+
+    local default_status=0
+    LINEAR_WORKSPACE="" "${SCRIPT_DIR}/github-daily-report.sh" "2025-07-01" >/dev/null 2>&1 || default_status=$?
+
+    unset LINEAR_API_KEY
+    unset CURL_CALLS_FILE
+    cleanup_mock_gh
+
+    if [[ "$clipboard_content" == *"• https://linear.app/example/issue/CHEV4-1961 - "* ]] &&
+       [[ "$clipboard_content" != *"[CHEV4-"* ]] &&
+       [[ ! -e "$TEST_DATA_DIR/curl-calls.txt" ]] &&
+       [ "$missing_workspace_status" -ne 0 ] &&
+       [[ "$missing_workspace_output" == *"need LINEAR_WORKSPACE"* ]] &&
+       [ "$default_status" -eq 0 ]; then
+        return 0
+    else
+        echo "Expected --linear-urls to print full Linear URLs without API calls and to need LINEAR_WORKSPACE" >&2
         return 1
     fi
 }
@@ -1026,7 +1063,7 @@ EOF
 
     local raw_output=$("${SCRIPT_DIR}/github-daily-report.sh" "2025-07-01" 2>&1 || true)
     local raw_clipboard=$(cat "$TEST_DATA_DIR/clipboard.txt")
-    local expected_raw_related=$'  related:\n    ◦ https://linear.app/example/issue/CHE-301\n    ◦ https://linear.app/example/issue/CHE-302'
+    local expected_raw_related=$'  related:\n    ◦ CHE-301\n    ◦ CHE-302'
 
     cleanup_mock_gh
 
@@ -1208,7 +1245,8 @@ run_test "PR deduplication across sections" test_deduplication
 run_test "Authored PRs are collected per repository" test_authored_prs_are_collected_per_repository
 run_test "Commit subtask ticket appears from commit message" test_commit_subtask_ticket_visible
 run_test "Branch commits filtered by author date" test_branch_commits_filtered_by_authored_date
-run_test "Clipboard uses raw Linear URLs" test_clipboard_uses_raw_linear_urls
+run_test "Clipboard uses plain Linear ticket IDs" test_clipboard_uses_plain_linear_ids
+run_test "--linear-urls prints full Linear URLs" test_linear_urls_flag
 run_test "Linear ticket links include issue titles" test_linear_ticket_link_includes_title
 run_test "Single-repository branch summary omits repository slug" test_single_repository_branch_summary_omits_repository_slug
 run_test "Same branch names stay separate per repository" test_same_branch_name_kept_separate_per_repo
