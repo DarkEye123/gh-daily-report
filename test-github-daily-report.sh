@@ -107,6 +107,10 @@ if [ "$1" = "api" ] && [ "$2" = "graphql" ]; then
             name=*)
                 repo_name="${arg#name=}"
                 ;;
+            branch=*)
+                branch_slug="${arg#branch=refs/heads/}"
+                branch_slug="${branch_slug//\//-}"
+                ;;
         esac
     done
 
@@ -127,7 +131,14 @@ if [ "$1" = "api" ] && [ "$2" = "graphql" ]; then
             cat "$TEST_DATA_DIR/branches.json"
         fi
     elif [[ "$*" == *"history(first: 100"* ]]; then
-        if [ -n "$repo_name" ] && [ -f "$TEST_DATA_DIR/commits-by-branch-${repo_name}.json" ]; then
+        if [ -f "$TEST_DATA_DIR/slow-branch-${branch_slug}" ]; then
+            sleep 1
+        fi
+        if [ -f "$TEST_DATA_DIR/fail-branch-${branch_slug}" ]; then
+            exit 1
+        elif [ -f "$TEST_DATA_DIR/commits-by-branch-ref-${branch_slug}.json" ]; then
+            cat "$TEST_DATA_DIR/commits-by-branch-ref-${branch_slug}.json"
+        elif [ -n "$repo_name" ] && [ -f "$TEST_DATA_DIR/commits-by-branch-${repo_name}.json" ]; then
             cat "$TEST_DATA_DIR/commits-by-branch-${repo_name}.json"
         else
             cat "$TEST_DATA_DIR/commits-by-branch.json"
@@ -602,6 +613,44 @@ test_branch_commits_filtered_by_authored_date() {
         return 0
     else
         echo "Expected only commits authored on 2025-07-01 in report output" >&2
+        return 1
+    fi
+}
+
+# Test: Branch commits are fetched in parallel batches, and a failed branch fetch only skips that branch
+test_parallel_branch_fetch_keeps_all_branches() {
+    setup_mock_gh
+    create_mock_data
+    export TEST_DATA_DIR
+
+    local branch_nodes=""
+    local i
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        branch_nodes+="{\"name\": \"feature/b${i}\", \"target\": {\"__typename\": \"Commit\", \"committedDate\": \"2025-07-01T15:00:00Z\"}},"
+        cat > "$TEST_DATA_DIR/commits-by-branch-ref-feature-b${i}.json" << EOF
+{"data": {"repository": {"ref": {"target": {"history": {"nodes": [
+  {"oid": "parallel${i}", "message": "feat: CHE-40${i} parallel work",
+   "author": {"name": "Test User", "user": {"login": "testuser"}},
+   "authoredDate": "2025-07-01T14:00:00Z", "associatedPullRequests": {"nodes": []}}
+]}}}}}}
+EOF
+    done
+    echo "{\"data\": {\"repository\": {\"refs\": {\"pageInfo\": {\"hasNextPage\": false, \"endCursor\": null}, \"nodes\": [${branch_nodes%,}]}}}}" > "$TEST_DATA_DIR/branches.json"
+    touch "$TEST_DATA_DIR/fail-branch-feature-b5"
+    touch "$TEST_DATA_DIR/slow-branch-feature-b10"
+
+    local output=$("${SCRIPT_DIR}/github-daily-report.sh" "2025-07-01" 2>&1 || true)
+
+    cleanup_mock_gh
+
+    for i in 1 2 3 4 6 7 8 9 10; do
+        if [[ "$output" != *"CHE-40${i} "* ]]; then
+            echo "Expected CHE-40${i} from branch feature/b${i} in report output" >&2
+            return 1
+        fi
+    done
+    if [[ "$output" == *"CHE-405 "* ]] || [[ "$output" != *"Failed to load commits for test/repo:feature/b5"* ]]; then
+        echo "Expected the failed branch feature/b5 to be skipped with a warning" >&2
         return 1
     fi
 }
@@ -1245,6 +1294,7 @@ run_test "PR deduplication across sections" test_deduplication
 run_test "Authored PRs are collected per repository" test_authored_prs_are_collected_per_repository
 run_test "Commit subtask ticket appears from commit message" test_commit_subtask_ticket_visible
 run_test "Branch commits filtered by author date" test_branch_commits_filtered_by_authored_date
+run_test "Parallel branch fetch keeps all branches" test_parallel_branch_fetch_keeps_all_branches
 run_test "Clipboard uses plain Linear ticket IDs" test_clipboard_uses_plain_linear_ids
 run_test "--linear-urls prints full Linear URLs" test_linear_urls_flag
 run_test "Linear ticket links include issue titles" test_linear_ticket_link_includes_title
