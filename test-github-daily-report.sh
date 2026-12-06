@@ -644,19 +644,19 @@ EOF
     cleanup_mock_gh
 
     for i in 1 2 3 4 6 7 8 9 10; do
-        if [[ "$output" != *"CHE-40${i} "* ]]; then
+        if [[ "$output" != *"[CHE-40${i}]("* ]]; then
             echo "Expected CHE-40${i} from branch feature/b${i} in report output" >&2
             return 1
         fi
     done
-    if [[ "$output" == *"CHE-405 "* ]] || [[ "$output" != *"Failed to load commits for test/repo:feature/b5"* ]]; then
+    if [[ "$output" == *"CHE-405]"* ]] || [[ "$output" != *"Failed to load commits for test/repo:feature/b5"* ]]; then
         echo "Expected the failed branch feature/b5 to be skipped with a warning" >&2
         return 1
     fi
 }
 
-# Test: Clipboard output uses plain Linear ticket IDs without resolving tickets
-test_clipboard_uses_plain_linear_ids() {
+# Test: Clipboard output links Linear ticket IDs by default, and --no-linear-links prints plain IDs
+test_clipboard_linear_id_links() {
     setup_mock_gh
     create_mock_data
 
@@ -665,28 +665,40 @@ test_clipboard_uses_plain_linear_ids() {
     export CURL_CALLS_FILE="$TEST_DATA_DIR/curl-calls.txt"
 
     "${SCRIPT_DIR}/github-daily-report.sh" "2025-07-01" >/dev/null 2>&1 || true
-    local clipboard_content=$(cat "$TEST_DATA_DIR/clipboard.txt")
+    local linked_clipboard=$(cat "$TEST_DATA_DIR/clipboard.txt")
+
+    "${SCRIPT_DIR}/github-daily-report.sh" "2025-07-01" --no-linear-links >/dev/null 2>&1 || true
+    local plain_clipboard=$(cat "$TEST_DATA_DIR/clipboard.txt")
+
+    local missing_workspace_status=0
+    local missing_workspace_output
+    missing_workspace_output=$(LINEAR_WORKSPACE="" "${SCRIPT_DIR}/github-daily-report.sh" "2025-07-01" 2>&1) || missing_workspace_status=$?
+
+    local plain_without_workspace_status=0
+    LINEAR_WORKSPACE="" "${SCRIPT_DIR}/github-daily-report.sh" "2025-07-01" --no-linear-links >/dev/null 2>&1 || plain_without_workspace_status=$?
 
     unset LINEAR_API_KEY
     unset CURL_CALLS_FILE
     cleanup_mock_gh
 
-    if [[ "$clipboard_content" == *$'Pull Requests Created:\n• '* ]] &&
-       [[ "$clipboard_content" != *"###"* ]] &&
-       [[ "$clipboard_content" == *"• CHEV4-1961 - "* ]] &&
-       [[ "$clipboard_content" != *"linear.app"* ]] &&
-       [[ "$clipboard_content" != *"[CHEV4-"* ]] &&
-       [[ "$clipboard_content" == *"[PR #"* ]] &&
-       [[ "$clipboard_content" == *"]("* ]] &&
-       [[ ! -e "$TEST_DATA_DIR/curl-calls.txt" ]]; then
+    if [[ "$linked_clipboard" == *$'Pull Requests Created:\n• '* ]] &&
+       [[ "$linked_clipboard" != *"###"* ]] &&
+       [[ "$linked_clipboard" == *"• [CHEV4-1961](https://linear.app/example/issue/CHEV4-1961) - "* ]] &&
+       [[ "$linked_clipboard" == *"[PR #"* ]] &&
+       [[ "$plain_clipboard" == *"• CHEV4-1961 - "* ]] &&
+       [[ "$plain_clipboard" != *"linear.app"* ]] &&
+       [[ ! -e "$TEST_DATA_DIR/curl-calls.txt" ]] &&
+       [ "$missing_workspace_status" -ne 0 ] &&
+       [[ "$missing_workspace_output" == *"need LINEAR_WORKSPACE"* ]] &&
+       [ "$plain_without_workspace_status" -eq 0 ]; then
         return 0
     else
-        echo "Expected clipboard output to use plain Linear ticket IDs without API calls" >&2
+        echo "Expected linked Linear IDs by default, plain IDs with --no-linear-links, and no API calls" >&2
         return 1
     fi
 }
 
-# Test: --linear-urls prints full Linear URLs and needs LINEAR_WORKSPACE, the default does not
+# Test: --linear-urls prints full Linear URLs and needs LINEAR_WORKSPACE
 test_linear_urls_flag() {
     setup_mock_gh
     create_mock_data
@@ -702,9 +714,6 @@ test_linear_urls_flag() {
     local missing_workspace_output
     missing_workspace_output=$(LINEAR_WORKSPACE="" "${SCRIPT_DIR}/github-daily-report.sh" "2025-07-01" --linear-urls 2>&1) || missing_workspace_status=$?
 
-    local default_status=0
-    LINEAR_WORKSPACE="" "${SCRIPT_DIR}/github-daily-report.sh" "2025-07-01" >/dev/null 2>&1 || default_status=$?
-
     unset LINEAR_API_KEY
     unset CURL_CALLS_FILE
     cleanup_mock_gh
@@ -713,11 +722,36 @@ test_linear_urls_flag() {
        [[ "$clipboard_content" != *"[CHEV4-"* ]] &&
        [[ ! -e "$TEST_DATA_DIR/curl-calls.txt" ]] &&
        [ "$missing_workspace_status" -ne 0 ] &&
-       [[ "$missing_workspace_output" == *"need LINEAR_WORKSPACE"* ]] &&
-       [ "$default_status" -eq 0 ]; then
+       [[ "$missing_workspace_output" == *"need LINEAR_WORKSPACE"* ]]; then
         return 0
     else
         echo "Expected --linear-urls to print full Linear URLs without API calls and to need LINEAR_WORKSPACE" >&2
+        return 1
+    fi
+}
+
+# Test: --resolve-linear wins over --linear-urls, and --linear-urls wins over --no-linear-links
+test_linear_flag_precedence() {
+    setup_mock_gh
+    create_mock_data
+
+    export TEST_DATA_DIR
+    export LINEAR_API_KEY="test-key"
+
+    "${SCRIPT_DIR}/github-daily-report.sh" "2025-07-01" --no-linear-links --linear-urls >/dev/null 2>&1 || true
+    local urls_clipboard=$(cat "$TEST_DATA_DIR/clipboard.txt")
+
+    "${SCRIPT_DIR}/github-daily-report.sh" "2025-07-01" --no-linear-links --linear-urls --resolve-linear >/dev/null 2>&1 || true
+    local resolved_clipboard=$(cat "$TEST_DATA_DIR/clipboard.txt")
+
+    unset LINEAR_API_KEY
+    cleanup_mock_gh
+
+    if [[ "$urls_clipboard" == *"• https://linear.app/example/issue/CHEV4-1961 - "* ]] &&
+       [[ "$resolved_clipboard" == *"[CHEV4-1961: Mock Linear issue](https://linear.app/example/issue/CHEV4-1961)"* ]]; then
+        return 0
+    else
+        echo "Expected --resolve-linear over --linear-urls over --no-linear-links" >&2
         return 1
     fi
 }
@@ -1110,7 +1144,7 @@ EOF
     local resolved_clipboard=$(cat "$TEST_DATA_DIR/clipboard.txt")
     local expected_related=$'  related:\n    ◦ [CHE-301](https://linear.app/example/issue/CHE-301)\n    ◦ [CHE-302](https://linear.app/example/issue/CHE-302)'
 
-    local raw_output=$("${SCRIPT_DIR}/github-daily-report.sh" "2025-07-01" 2>&1 || true)
+    local raw_output=$("${SCRIPT_DIR}/github-daily-report.sh" "2025-07-01" --no-linear-links 2>&1 || true)
     local raw_clipboard=$(cat "$TEST_DATA_DIR/clipboard.txt")
     local expected_raw_related=$'  related:\n    ◦ CHE-301\n    ◦ CHE-302'
 
@@ -1295,8 +1329,9 @@ run_test "Authored PRs are collected per repository" test_authored_prs_are_colle
 run_test "Commit subtask ticket appears from commit message" test_commit_subtask_ticket_visible
 run_test "Branch commits filtered by author date" test_branch_commits_filtered_by_authored_date
 run_test "Parallel branch fetch keeps all branches" test_parallel_branch_fetch_keeps_all_branches
-run_test "Clipboard uses plain Linear ticket IDs" test_clipboard_uses_plain_linear_ids
+run_test "Clipboard links Linear ticket IDs" test_clipboard_linear_id_links
 run_test "--linear-urls prints full Linear URLs" test_linear_urls_flag
+run_test "Linear flag precedence" test_linear_flag_precedence
 run_test "Linear ticket links include issue titles" test_linear_ticket_link_includes_title
 run_test "Single-repository branch summary omits repository slug" test_single_repository_branch_summary_omits_repository_slug
 run_test "Same branch names stay separate per repository" test_same_branch_name_kept_separate_per_repo

@@ -21,6 +21,7 @@ NC='\033[0m' # No Color
 # Parse optional Linear flags and date argument (default to previous working day)
 RESOLVE_LINEAR=false
 LINEAR_URLS=false
+LINEAR_LINKS=true
 USE_FULL_REPOS=false
 CLI_REPOS=""
 RAW_DATE=""
@@ -29,6 +30,8 @@ for argument in "$@"; do
         RESOLVE_LINEAR=true
     elif [ "$argument" = "--linear-urls" ]; then
         LINEAR_URLS=true
+    elif [ "$argument" = "--no-linear-links" ]; then
+        LINEAR_LINKS=false
     elif [ "$argument" = "--full" ]; then
         USE_FULL_REPOS=true
     elif [[ "$argument" == --repos=* ]]; then
@@ -93,8 +96,8 @@ if [ -z "$GITHUB_REPOS" ]; then
     exit 1
 fi
 
-if { [ "$RESOLVE_LINEAR" = true ] || [ "$LINEAR_URLS" = true ]; } && [ -z "$LINEAR_WORKSPACE" ]; then
-    echo -e "${RED}Error: --resolve-linear and --linear-urls need LINEAR_WORKSPACE. Set it in .env (see .env.example).${NC}" >&2
+if { [ "$RESOLVE_LINEAR" = true ] || [ "$LINEAR_URLS" = true ] || [ "$LINEAR_LINKS" = true ]; } && [ -z "$LINEAR_WORKSPACE" ]; then
+    echo -e "${RED}Error: Linear links need LINEAR_WORKSPACE. Set it in .env (see .env.example) or pass --no-linear-links.${NC}" >&2
     exit 1
 fi
 echo -e "${PURPLE}Repositories: ${GITHUB_REPOS}${NC}"
@@ -263,6 +266,8 @@ format_linear_ticket() {
     if [ "$RESOLVE_LINEAR" != true ]; then
         if [ "$LINEAR_URLS" = true ]; then
             echo "$linear_url"
+        elif [ "$LINEAR_LINKS" = true ]; then
+            echo "[${ticket_id}](${linear_url})"
         else
             echo "$ticket_id"
         fi
