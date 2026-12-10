@@ -655,6 +655,48 @@ EOF
     fi
 }
 
+# Test: A GitHub timeout page is retried, and a lasting timeout gives a short error without the HTML page
+test_github_timeout_is_retried_without_html_dump() {
+    setup_mock_gh
+    create_mock_data
+    export TEST_DATA_DIR
+
+    mv "$MOCK_DIR/gh" "$MOCK_DIR/gh-mock"
+    cat > "$MOCK_DIR/gh" << 'EOF'
+#!/bin/bash
+if [[ "$*" == *"commenter:"* ]] && [ ! -f "$TEST_DATA_DIR/timeout-recovered" ]; then
+    [ -f "$TEST_DATA_DIR/timeout-once" ] && touch "$TEST_DATA_DIR/timeout-recovered"
+    echo '<!DOCTYPE html><p>We couldn'"'"'t respond to your request in time.</p>' >&2
+    echo "gh: HTTP 504" >&2
+    exit 1
+fi
+exec "$(dirname "$0")/gh-mock" "$@"
+EOF
+    chmod +x "$MOCK_DIR/gh"
+
+    touch "$TEST_DATA_DIR/timeout-once"
+    local recovered_status=0
+    local recovered_output
+    recovered_output=$("${SCRIPT_DIR}/github-daily-report.sh" "2025-07-01" 2>&1) || recovered_status=$?
+
+    rm -f "$TEST_DATA_DIR/timeout-once" "$TEST_DATA_DIR/timeout-recovered"
+    local failed_status=0
+    local failed_output
+    failed_output=$("${SCRIPT_DIR}/github-daily-report.sh" "2025-07-01" 2>&1) || failed_status=$?
+
+    cleanup_mock_gh
+
+    if [ "$recovered_status" -ne 0 ] || [[ "$recovered_output" != *"retrying"* ]] || [[ "$recovered_output" == *"DOCTYPE"* ]]; then
+        echo "Expected one timeout to be retried and the report to finish" >&2
+        return 1
+    fi
+    if [ "$failed_status" -eq 0 ] || [[ "$failed_output" == *"DOCTYPE"* ]] || \
+       [[ "$failed_output" != *"GitHub request failed while searching commented PRs: GitHub did not respond. Try again later."* ]]; then
+        echo "Expected a lasting timeout to stop the script with a short error" >&2
+        return 1
+    fi
+}
+
 # Test: Clipboard output links Linear ticket IDs by default, and --no-linear-links prints plain IDs
 test_clipboard_linear_id_links() {
     setup_mock_gh
@@ -1329,6 +1371,7 @@ run_test "Authored PRs are collected per repository" test_authored_prs_are_colle
 run_test "Commit subtask ticket appears from commit message" test_commit_subtask_ticket_visible
 run_test "Branch commits filtered by author date" test_branch_commits_filtered_by_authored_date
 run_test "Parallel branch fetch keeps all branches" test_parallel_branch_fetch_keeps_all_branches
+run_test "GitHub timeout is retried without HTML dump" test_github_timeout_is_retried_without_html_dump
 run_test "Clipboard links Linear ticket IDs" test_clipboard_linear_id_links
 run_test "--linear-urls prints full Linear URLs" test_linear_urls_flag
 run_test "Linear flag precedence" test_linear_flag_precedence

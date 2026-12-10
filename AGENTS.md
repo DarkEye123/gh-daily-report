@@ -219,7 +219,8 @@ Examples:
 6. **Linear API**: Always validate ticket IDs to prevent GraphQL injection
 7. **Weekend Date Ranges**: Friday/Saturday/Sunday inputs may expand to a range instead of staying single-day
 8. **Merged PR History**: Resolved work may come from merged PR commit history even when no same-day branch commits exist
-9. **Report Format**: Do not use markdown lists (`- `) or `###` headers in the report text. Geekbot joins the list blocks that Slack makes from them into one line. See "Slack and Geekbot Formatting" in README.md
+9. **GitHub Timeouts**: GitHub can answer with a 5xx error or an HTML timeout page. When the script cannot continue without a `gh` call, run that call through `gh_with_retry`. Without it, `set -e` stops the script and the error can dump the whole page into the terminal. Calls that skip their item on failure do not need it
+10. **Report Format**: Do not use markdown lists (`- `) or `###` headers in the report text. Geekbot joins the list blocks that Slack makes from them into one line. See "Slack and Geekbot Formatting" in README.md
 
 ## Handover Strategy
 
