@@ -259,6 +259,7 @@ Run the test suite with:
 ## Notes
 
 - The script uses `gh api user` to identify the current GitHub user
+- When GitHub times out or returns a 5xx error, the script tries the request again, up to 3 times. If all tries fail, it stops with a short error. Run it again later
 - There is no built-in `--help` flag
 - Clipboard copy happens only when `pbcopy` is installed and the report is non-empty
 - Linear URLs are generated against `https://linear.app/<LINEAR_WORKSPACE>/issue/<ticket-id>`

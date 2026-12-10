@@ -283,8 +283,38 @@ format_linear_ticket() {
 }
 
 
+# GitHub sometimes answers with a 5xx or a timeout page. Retry those, and print a short error instead of the page.
+gh_with_retry() {
+    local step="$1"
+    shift
+    local output_file error_file attempt error_message
+    output_file=$(mktemp)
+    error_file=$(mktemp)
+
+    for attempt in 1 2 3; do
+        if gh "$@" > "$output_file" 2> "$error_file"; then
+            cat "$output_file"
+            rm -f "$output_file" "$error_file"
+            return 0
+        fi
+        if ! grep -Eqi 'HTTP 5[0-9][0-9]|timeout|timed out|respond to your request in time|Bad Gateway|Service Unavailable' "$error_file"; then
+            error_message=$(head -n 1 "$error_file" | cut -c1-200)
+            break
+        fi
+        error_message="GitHub did not respond. Try again later."
+        if [ "$attempt" -lt 3 ]; then
+            echo -e "${YELLOW}    ⚠️  GitHub did not respond while ${step}; retrying...${NC}" >&2
+            sleep "$attempt"
+        fi
+    done
+
+    echo -e "${RED}Error: GitHub request failed while ${step}: ${error_message}${NC}" >&2
+    rm -f "$output_file" "$error_file"
+    return 1
+}
+
 # Get current user
-CURRENT_USER=$(gh api user --jq '.login')
+CURRENT_USER=$(gh_with_retry "loading your GitHub user" api user --jq '.login')
 CURRENT_USER_NAME=$(gh api user --jq '.name // ""' 2>/dev/null || echo "")
 echo -e "${PURPLE}Current user: ${CURRENT_USER}${NC}"
 
@@ -366,7 +396,7 @@ if [ -z "$LOOKBACK_DATE" ] || [ "$LOOKBACK_DATE" = "" ]; then
     exit 1
 fi
 
-gh search prs ${REPO_FILTER} reviewed-by:@me updated:">=${LOOKBACK_DATE}" \
+gh_with_retry "searching reviewed PRs" search prs ${REPO_FILTER} reviewed-by:@me updated:">=${LOOKBACK_DATE}" \
     --json number,title,url,repository,author \
     --limit 200 \
     > "$TEMP_DIR/reviewed_all.json"
@@ -438,7 +468,7 @@ for repo in $GITHUB_REPOS; do
     GRAPHQL_REPO_FILTER="${GRAPHQL_REPO_FILTER}repo:${repo}"
 done
 
-gh api graphql -f query="
+gh_with_retry "searching commented PRs" api graphql -f query="
 {
   search(first: 100, type: ISSUE, query: \"commenter:${CURRENT_USER} updated:>=${LOOKBACK_DATE} is:pr ${GRAPHQL_REPO_FILTER}\") {
     nodes {
