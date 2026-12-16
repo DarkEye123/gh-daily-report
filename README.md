@@ -203,7 +203,7 @@ export LINEAR_API_KEY="your-linear-api-key"
 
 ### `AGENT_ACTIVITY_DB`
 
-The SQLite database of the agent activity hook. The hook writes it and the report reads it. Default: `~/.local/share/agent-activity/activity.db`.
+The SQLite database of the agent activity hook. The hook writes it and the report reads it. Default: `~/.local/share/agent-activity/activity.db`. The hook does not read `.env`, so when you set a different file here, also set it for the hook (see [What the hook records](#what-the-hook-records)).
 
 ## Output Structure
 
@@ -295,13 +295,15 @@ The `agent-activity/` folder has a hook for AI coding agents (Claude Code and Co
 
 ### How the report uses the data
 
-When the database has events in the report range, the report checks only the branches where the agents ran git. It reads the branches of each repository from one day before the range to one day after it, because the range is in UTC. It still gets the commits from GitHub and filters them by author date, so the report text is the same.
+The report decides for each repository. When the database has events of a repository in the report range, the report checks only the branches of that repository where the agents worked. It reads these branches from one day before the range to one day after it, because the range is in UTC. It still gets the commits from GitHub and filters them by author date. The report header names the repositories that used the database.
 
-The report scans all branches on GitHub when one of these is true:
+The report scans all branches of a repository on GitHub when one of these is true:
 
 - The database does not exist, or `sqlite3` is not installed
-- The database has no events in the report range, for example for a day of work on another machine
+- The database has no events of that repository in the report range, for example for a day of work on another machine
 - You pass `--github-scan`
+
+In a repository with agent events, the report does not see commits on other branches, for example commits that you made by hand on a branch that no agent used. Pass `--github-scan` for such a day.
 
 The other sections (created PRs, reviews, comments and merged PRs) always come from GitHub.
 
@@ -319,10 +321,11 @@ The `raw` column keeps the full event as JSON:
 - The first 2048 characters of each output stream
 - The agent and the session
 - The repository, branch and HEAD commit of the directory where the command ran
+- The branches that the command touched: for each repository of the command, its current branch and the branches with a new commit. This keeps a branch that the command committed on and then left
 
-The hook does not hide secrets. The database is for your local use only.
+The hook does not hide secrets. Only your user can read the database folder and file that the hook creates. The database is for your local use only.
 
-The default database is `~/.local/share/agent-activity/activity.db`. Set `AGENT_ACTIVITY_DB` to use a different file.
+The default database is `~/.local/share/agent-activity/activity.db`. To use a different file, set `AGENT_ACTIVITY_DB` in the environment of the agent (for example in the hook `command`) and for the report. The hook does not read the `.env` file.
 
 The hook needs `jq` and `sqlite3` 3.38 or later. When one of them is missing, the hook records nothing. The hook always exits with 0, so it does not stop the agent.
 

@@ -657,47 +657,60 @@ queue_branch_commit_fetch() {
 }
 
 # The agent activity hook (agent-activity/) records the branches where the agents ran git.
-# When the database has events in the report range, check only those branches.
-# Otherwise (another machine, hook not installed) scan all branches on GitHub.
+# For each repository with events in the report range, check only those branches.
+# Scan all branches on GitHub for the other repositories (no agent work there,
+# another machine, hook not installed).
 AGENT_ACTIVITY_DB="${AGENT_ACTIVITY_DB:-$HOME/.local/share/agent-activity/activity.db}"
 
 query_activity_db() {
     sqlite3 -readonly -cmd ".timeout 5000" "$AGENT_ACTIVITY_DB" "$1" 2>/dev/null || true
 }
 
+# One row for each repository and branch of an event: the directory of its last
+# step, plus the branches that the command touched.
+ACTIVITY_BRANCH_ROWS="
+    SELECT repo, branch, ts FROM events
+    UNION ALL
+    SELECT json_extract(touched.value, '\$.remote'), json_extract(touched.value, '\$.branch'), events.ts
+    FROM events, json_each(events.raw, '\$.touched') AS touched"
+
+count_activity_events() {
+    query_activity_db "
+        SELECT count(*) FROM (${ACTIVITY_BRANCH_ROWS})
+        WHERE lower(repo) = lower('$1') AND ts BETWEEN '${START_OF_RANGE}' AND '${END_OF_RANGE}'"
+}
+
 # Widen the window by one day on each side, because the report range is in UTC and the work is in local time.
 list_activity_branches() {
-    local repo_lower
-    repo_lower=$(echo "$1" | tr '[:upper:]' '[:lower:]')
     query_activity_db "
-        SELECT DISTINCT branch FROM events
-        WHERE lower(repo) = '${repo_lower}' AND branch IS NOT NULL AND branch != 'HEAD'
-          AND julianday(ts) BETWEEN julianday('${START_OF_RANGE}') - 1 AND julianday('${END_OF_RANGE}') + 1
+        SELECT DISTINCT branch FROM (${ACTIVITY_BRANCH_ROWS})
+        WHERE lower(repo) = lower('$1') AND branch IS NOT NULL AND branch != 'HEAD'
+          AND ts BETWEEN strftime('%Y-%m-%dT%H:%M:%SZ', '${START_OF_RANGE}', '-1 day')
+                     AND strftime('%Y-%m-%dT%H:%M:%SZ', '${END_OF_RANGE}', '+1 day')
         ORDER BY branch"
 }
 
-USE_ACTIVITY_DB=false
-if [ "$FORCE_GITHUB_SCAN" = false ] && command -v sqlite3 >/dev/null 2>&1 && [ -f "$AGENT_ACTIVITY_DB" ]; then
-    activity_event_count=$(query_activity_db "
-        SELECT count(*) FROM events
-        WHERE julianday(ts) BETWEEN julianday('${START_OF_RANGE}') AND julianday('${END_OF_RANGE}')")
-    case "$activity_event_count" in
-        '' | *[!0-9]*) activity_event_count=0 ;;
-    esac
-    if [ "$activity_event_count" -gt 0 ]; then
-        USE_ACTIVITY_DB=true
-    fi
-fi
-
 github_scan_repos="$GITHUB_REPOS"
-if [ "$USE_ACTIVITY_DB" = true ]; then
+activity_repos=""
+if [ "$FORCE_GITHUB_SCAN" = false ] && command -v sqlite3 >/dev/null 2>&1 && [ -f "$AGENT_ACTIVITY_DB" ]; then
     github_scan_repos=""
-    echo -e "${YELLOW}    Using branches from the agent activity database (${activity_event_count} events). Pass --github-scan to scan all branches.${NC}"
     for repo in $GITHUB_REPOS; do
+        activity_event_count=$(count_activity_events "$repo")
+        case "$activity_event_count" in
+            '' | *[!0-9]*) activity_event_count=0 ;;
+        esac
+        if [ "$activity_event_count" -eq 0 ]; then
+            github_scan_repos="${github_scan_repos} ${repo}"
+            continue
+        fi
+        activity_repos="${activity_repos} ${repo}"
         while IFS= read -r branch_name; do
             [ -n "$branch_name" ] && queue_branch_commit_fetch "$repo" "$branch_name"
         done <<< "$(list_activity_branches "$repo")"
     done
+fi
+if [ -n "$activity_repos" ]; then
+    echo -e "${YELLOW}    Using branches from the agent activity database for:${activity_repos}. Pass --github-scan to scan all branches.${NC}"
 fi
 
 for repo in $github_scan_repos; do

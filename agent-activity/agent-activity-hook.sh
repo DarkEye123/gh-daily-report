@@ -13,14 +13,19 @@ fi
 db_path="${AGENT_ACTIVITY_DB:-$HOME/.local/share/agent-activity/activity.db}"
 max_output_chars=2048
 relevant_command_pattern='(^|[^[:alnum:]_.-])(git|gh)([^[:alnum:]_-]|$)|api\.github\.com|api\.linear\.app'
-dir_change_pattern="(^|[;&|(])[[:space:]]*cd[[:space:]]+(\"[^\"]+\"|'[^']+'|[^[:space:];&|)]+)|git[[:space:]]+-C[[:space:]]+(\"[^\"]+\"|'[^']+'|[^[:space:];&|)]+)"
+dir_path_pattern="(\"[^\"]+\"|'[^']+'|[^[:space:];&|)}]+)"
+cd_pattern="(^|[;&|({]|(^|[[:space:]])(then|do|else))[[:space:]]*(cd|pushd)[[:space:]]+(--[[:space:]]+)?${dir_path_pattern}"
+git_dir_pattern="git([[:space:]]+-c[[:space:]]+[^[:space:]]+)*[[:space:]]+-C[[:space:]]+${dir_path_pattern}"
+
+# The log keeps commands and their output, so only the user can read it.
+umask 077
 
 command -v jq >/dev/null 2>&1 || exit 0
 command -v sqlite3 >/dev/null 2>&1 || exit 0
 
 payload=$(cat)
-fields=$(printf '%s' "$payload" | jq -r '[.hook_event_name // "", .tool_name // "", .cwd // ""] | join("\u001f")' 2>/dev/null) || exit 0
-IFS=$'\x1f' read -r event tool cwd <<< "$fields"
+fields=$(printf '%s' "$payload" | jq -r '[.hook_event_name // "", .tool_name // "", .cwd // "", (.duration_ms // "" | tostring)] | join("\u001f")' 2>/dev/null) || exit 0
+IFS=$'\x1f' read -r event tool cwd duration_ms <<< "$fields"
 
 case "$event" in
     SessionStart) ;;
@@ -54,60 +59,151 @@ expand_path() {
     esac
 }
 
+# Blank heredoc bodies and replace the command separators inside quotes, so a
+# commit message that contains "; cd /tmp" does not look like a `cd`.
+mask_quoted_text() {
+    awk '
+    {
+        line = $0
+        if (heredoc != "") {
+            trimmed = line
+            sub(/^[ \t]+/, "", trimmed)
+            if (trimmed == heredoc) heredoc = ""
+            print ""
+            next
+        }
+        out = (quote != "") ? "_" : ""
+        n = length(line)
+        for (i = 1; i <= n; i++) {
+            c = substr(line, i, 1)
+            if (quote == "") {
+                if (c == "\\") { out = out c substr(line, i + 1, 1); i++; continue }
+                if (c == "\047" || c == "\"") {
+                    quote = c
+                } else if (substr(line, i, 2) == "<<" && substr(line, i, 3) != "<<<") {
+                    rest = substr(line, i + 2)
+                    sub(/^-?[ \t]*/, "", rest)
+                    if (match(rest, /^[\047"]?[A-Za-z_][A-Za-z0-9_]*/)) {
+                        pending = substr(rest, RSTART, RLENGTH)
+                        gsub(/[\047"]/, "", pending)
+                    }
+                }
+            } else if (quote == "\"" && c == "\\") {
+                out = out c substr(line, i + 1, 1); i++; continue
+            } else if (c == quote) {
+                quote = ""
+            } else if (c ~ /[;&|(){}]/) {
+                c = "_"
+            }
+            out = out c
+        }
+        print out
+        if (pending != "") { heredoc = pending; pending = "" }
+    }'
+}
+
+# Print every directory that the command works in, one for each line. The last
+# line is the directory of its last step.
 # Claude Code already reports a `cd` inside its working directories in `cwd`,
 # but resets `cwd` after a `cd` outside them, and `git -C` never changes it.
 # So an absolute `cd` and `git -C` move the directory, and a relative `cd`
-# moves it only after an absolute `cd` in the same command.
-resolve_command_dir() {
-    local dir="$cwd" has_absolute_cd=false match target
+# moves it only after an absolute `cd` in the same command. A step to a
+# directory that does not exist is skipped.
+resolve_command_dirs() {
+    local dir="$cwd" has_absolute_cd=false match target next
+    printf '%s\n' "$cwd"
     while IFS= read -r match; do
         [ -n "$match" ] || continue
+        next=""
         case "$match" in
             git[[:space:]]*)
-                target=$(printf '%s' "$match" | sed -E 's/^git[[:space:]]+-C[[:space:]]+//')
-                dir=$(expand_path "$target" "$dir")
+                target=$(printf '%s' "$match" | sed -E 's/^git([[:space:]]+-c[[:space:]]+[^[:space:]]+)*[[:space:]]+-C[[:space:]]+//')
+                next=$(expand_path "$target" "$dir")
                 ;;
             *)
-                target=$(printf '%s' "$match" | sed -E 's/^[;&|([:space:]]*cd[[:space:]]+//')
+                target=$(printf '%s' "$match" | sed -E 's/^[;&|({[:space:]]*((then|do|else)[[:space:]]*)?(cd|pushd)[[:space:]]+(--[[:space:]]+)?//')
                 case "$target" in
                     /* | "~"* | [\"\']/* | [\"\']"~"*)
-                        dir=$(expand_path "$target" "$dir")
+                        next=$(expand_path "$target" "$dir")
                         has_absolute_cd=true
                         ;;
                     *)
                         if [ "$has_absolute_cd" = true ]; then
-                            dir=$(expand_path "$target" "$dir")
+                            next=$(expand_path "$target" "$dir")
                         fi
                         ;;
                 esac
                 ;;
         esac
-    done <<< "$(printf '%s' "$shell_command" | grep -oE "$dir_change_pattern")"
-    (cd "$dir" 2>/dev/null && pwd) || printf '%s' "$cwd"
+        if [ -n "$next" ] && next=$(cd "$next" 2>/dev/null && pwd); then
+            case "$match" in
+                git[[:space:]]*) ;;
+                *) dir="$next" ;;
+            esac
+            printf '%s\n' "$next"
+        fi
+    done <<< "$(printf '%s\n' "$shell_command" | mask_quoted_text | grep -oE "${cd_pattern}|${git_dir_pattern}")"
 }
 
-command_dir="$cwd"
+remote_slug() {
+    git -C "$1" config --get remote.origin.url 2>/dev/null \
+        | sed -E 's#\.git$##; s#^.*[:/]([^/:]+/[^/:]+)$#\1#'
+}
+
+command_dirs="$cwd"
 if [ -n "$shell_command" ]; then
-    command_dir=$(resolve_command_dir)
+    command_dirs=$(resolve_command_dirs)
 fi
+command_dir=$(printf '%s\n' "$command_dirs" | sed -n '$p')
 
 repo_json="null"
 if [ -n "$command_dir" ] && repo_lines=$(git -C "$command_dir" rev-parse --show-toplevel HEAD --abbrev-ref HEAD 2>/dev/null); then
     repo_root=$(printf '%s\n' "$repo_lines" | sed -n 1p)
     repo_head=$(printf '%s\n' "$repo_lines" | sed -n 2p)
     repo_branch=$(printf '%s\n' "$repo_lines" | sed -n 3p)
-    repo_remote=$(git -C "$command_dir" config --get remote.origin.url 2>/dev/null \
-        | sed -E 's#\.git$##; s#^.*[:/]([^/:]+/[^/:]+)$#\1#')
     repo_json=$(jq -cn --arg root "$repo_root" --arg branch "$repo_branch" \
-        --arg head "$repo_head" --arg remote "$repo_remote" \
+        --arg head "$repo_head" --arg remote "$(remote_slug "$command_dir")" \
         '{remote: $remote, branch: $branch, head: $head, root: $root} | with_entries(select(.value != ""))')
 fi
+
+# One command can commit on a branch and then leave it, or work in several
+# repositories. So record, for each repository of the command, its current
+# branch and the local branches whose tip commit is newer than the command.
+touched_window_seconds=300
+case "$duration_ms" in
+    '' | *[!0-9]*) ;;
+    *) touched_window_seconds=$((duration_ms / 1000 + 60)) ;;
+esac
+touched_since=$(( $(date +%s) - touched_window_seconds ))
+touched_lines=""
+seen_roots="|"
+while IFS= read -r touched_dir; do
+    [ -n "$touched_dir" ] || continue
+    touched_root=$(git -C "$touched_dir" rev-parse --show-toplevel 2>/dev/null) || continue
+    case "$seen_roots" in *"|${touched_root}|"*) continue ;; esac
+    seen_roots="${seen_roots}${touched_root}|"
+    touched_remote=$(remote_slug "$touched_root")
+    [ -n "$touched_remote" ] || continue
+    touched_branches=$(
+        git -C "$touched_root" rev-parse --abbrev-ref HEAD 2>/dev/null
+        git -C "$touched_root" for-each-ref --format='%(committerdate:raw) %(refname:short)' refs/heads 2>/dev/null \
+            | awk -v since="$touched_since" '$1 >= since { print $3 }'
+    )
+    while IFS= read -r touched_branch; do
+        [ -n "$touched_branch" ] && [ "$touched_branch" != "HEAD" ] || continue
+        touched_lines="${touched_lines}${touched_remote}"$'\t'"${touched_branch}"$'\n'
+    done <<< "$touched_branches"
+done <<< "$command_dirs"
+touched_json=$(printf '%s' "$touched_lines" | jq -R -s -c '
+    split("\n") | map(select(length > 0) | split("\t") | {remote: .[0], branch: .[1]}) | unique
+    | if length == 0 then null else . end')
 
 line=$(printf '%s' "$payload" | jq -c \
     --arg agent "$agent" \
     --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     --arg dir "$command_dir" \
     --argjson repo "$repo_json" \
+    --argjson touched "$touched_json" \
     --argjson max "$max_output_chars" '
     def cut: if type == "string" and length > $max then .[0:$max] else . end;
     def is_long: type == "string" and length > $max;
@@ -125,6 +221,7 @@ line=$(printf '%s' "$payload" | jq -c \
         cwd,
         dir: (if $dir != .cwd then $dir else null end),
         repo: $repo,
+        touched: $touched,
         input: .tool_input,
         output: (
             if $response == null then null
@@ -146,9 +243,9 @@ line=$(printf '%s' "$payload" | jq -c \
     | with_entries(select(.value != null))' 2>/dev/null) || exit 0
 
 # The columns are generated from `raw`, so the insert has one value. A SQL
-# string literal needs only its single quotes doubled. Do this in a plain
-# assignment: inside double quotes, bash 3.2 keeps the backslashes.
-sql_line=${line//\'/\'\'}
+# string literal needs only its single quotes doubled. Use sed: the bash 3.2
+# `${line//...}` replacement takes many seconds on a 1 MB line.
+sql_line=$(printf '%s' "$line" | sed "s/'/''/g")
 mkdir -p "$(dirname "$db_path")" 2>/dev/null || exit 0
 printf '%s' "PRAGMA journal_mode = WAL;
 CREATE TABLE IF NOT EXISTS events (

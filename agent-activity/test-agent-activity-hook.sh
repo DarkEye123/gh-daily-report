@@ -20,6 +20,8 @@ trap 'rm -rf "$TEST_TMP_DIR"' EXIT
 export AGENT_ACTIVITY_DB="${TEST_TMP_DIR}/db/activity.db"
 export GIT_CONFIG_GLOBAL=/dev/null
 export GIT_CONFIG_NOSYSTEM=1
+export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.com
+export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.com
 
 WORK="${TEST_TMP_DIR}/work"
 OUTSIDE="${TEST_TMP_DIR}/outside"
@@ -37,6 +39,7 @@ make_repo() {
 make_repo "$WORK" "feat/work-branch" "https://github.com/test/work.git"
 make_repo "$OUTSIDE" "feat/outside-branch" "git@github.com:test/outside.git"
 mkdir -p "$WORK/sub" "$PLAIN"
+make_repo "$WORK/sub/sub" "feat/nested-branch" "https://github.com/test/nested.git"
 
 run_test() {
     local test_name="$1"
@@ -241,6 +244,70 @@ test_parallel_writes_keep_every_row() {
     [ "$(sqlite3 "$AGENT_ACTIVITY_DB" "SELECT count(DISTINCT json_extract(raw, '\$.tool_use_id')) FROM events WHERE length(json_extract(raw, '\$.input.command')) = ${#long_command}")" = "20" ]
 }
 
+has_touched() {
+    [ "$(last_field "[.touched[]? | select(.remote == \"$1\" and .branch == \"$2\")] | length")" = "1" ]
+}
+
+test_branch_left_in_same_command_is_touched() {
+    local command="git checkout -q -b feat/left && git commit -q --allow-empty -m left && git checkout -q feat/work-branch"
+    (cd "$WORK" && eval "$command")
+    run_hook "$(bash_payload "$WORK" "$command")"
+    [ "$(last_field .repo.branch)" = "feat/work-branch" ] &&
+    has_touched "test/work" "feat/left" &&
+    has_touched "test/work" "feat/work-branch"
+}
+
+test_git_dash_c_in_two_repos_touches_both() {
+    run_hook "$(bash_payload "$PLAIN" "git -C $WORK status && git -C $OUTSIDE status")"
+    [ "$(last_field .repo.remote)" = "test/outside" ] &&
+    has_touched "test/work" "feat/work-branch" &&
+    has_touched "test/outside" "feat/outside-branch"
+}
+
+test_sibling_worktree_commit_is_touched() {
+    git -C "$WORK" worktree add -q -b feat/sibling-wt "$TEST_TMP_DIR/work-wt"
+    git -C "$TEST_TMP_DIR/work-wt" commit -q --allow-empty -m "worktree work"
+    run_hook "$(bash_payload "$WORK" "cd ../work-wt && git commit -q --allow-empty -m 'worktree work'")"
+    has_touched "test/work" "feat/sibling-wt"
+}
+
+test_cd_inside_quotes_and_heredoc_is_ignored() {
+    run_hook "$(bash_payload "$WORK" "git commit -m 'fix: x; cd /tmp && rm y'")"
+    [ "$(last_field 'has("dir")')" = "false" ] &&
+    run_hook "$(bash_payload "$WORK" "git commit -m \"first line
+cd /tmp\"")" &&
+    [ "$(last_field 'has("dir")')" = "false" ] &&
+    run_hook "$(bash_payload "$WORK" "git commit -F - <<'EOF'
+feat: x
+cd /tmp
+EOF")" &&
+    [ "$(last_field 'has("dir")')" = "false" ] &&
+    [ "$(last_field .repo.branch)" = "feat/work-branch" ]
+}
+
+test_other_cd_forms_set_dir() {
+    local command
+    for command in \
+        "git -c core.pager=cat -C $OUTSIDE log -1" \
+        "if true; then cd $OUTSIDE; fi; git status" \
+        "{ cd $OUTSIDE; git status; }" \
+        "cd -- $OUTSIDE && git status" \
+        "pushd $OUTSIDE && git status" \
+        "cd $OUTSIDE && cd \"\$MISSING_DIR\" && git status"; do
+        run_hook "$(bash_payload "$WORK" "$command")"
+        if [ "$(last_field .dir)" != "$OUTSIDE" ]; then
+            echo "Expected dir $OUTSIDE for: $command" >&2
+            return 1
+        fi
+    done
+}
+
+test_database_is_private_to_the_user() {
+    run_hook "$(bash_payload "$WORK" "git status")"
+    ls -ld "$(dirname "$AGENT_ACTIVITY_DB")" | grep -q '^drwx------' &&
+    ls -l "$AGENT_ACTIVITY_DB" | grep -q '^-rw-------'
+}
+
 test_other_tools_and_bad_input_are_ignored() {
     run_hook '{"hook_event_name":"PostToolUse","tool_name":"Read","cwd":"/","tool_input":{}}' &&
     run_hook 'not json' &&
@@ -269,6 +336,12 @@ run_test "Codex payload shape" test_codex_payload_shape
 run_test "columns are generated from raw" test_columns_are_generated_from_raw
 run_test "quotes and newlines are stored intact" test_quotes_and_newlines_are_stored_intact
 run_test "parallel writes keep every row" test_parallel_writes_keep_every_row
+run_test "branch left in the same command is touched" test_branch_left_in_same_command_is_touched
+run_test "git -C in two repos touches both" test_git_dash_c_in_two_repos_touches_both
+run_test "sibling worktree commit is touched" test_sibling_worktree_commit_is_touched
+run_test "cd inside quotes and heredoc is ignored" test_cd_inside_quotes_and_heredoc_is_ignored
+run_test "other cd forms set dir" test_other_cd_forms_set_dir
+run_test "database is private to the user" test_database_is_private_to_the_user
 run_test "other tools and bad input are ignored" test_other_tools_and_bad_input_are_ignored
 
 echo "================================="

@@ -128,7 +128,7 @@ if [ "$1" = "api" ] && [ "$2" = "graphql" ]; then
     elif [[ "$*" == *"type: ISSUE"* ]]; then
         cat "$TEST_DATA_DIR/comment-search.json"
     elif [[ "$*" == *"refs(refPrefix: \"refs/heads/\""* ]]; then
-        touch "$TEST_DATA_DIR/branches-listed"
+        touch "$TEST_DATA_DIR/branches-listed" "$TEST_DATA_DIR/branches-listed-${repo_name}"
         if [ -n "$repo_name" ] && [ -f "$TEST_DATA_DIR/branches-${repo_name}.json" ]; then
             cat "$TEST_DATA_DIR/branches-${repo_name}.json"
         else
@@ -623,6 +623,7 @@ test_branch_commits_filtered_by_authored_date() {
 
 # Mock branches feature/b1 to feature/b10. Branch feature/bN has one commit with ticket CHE-40N.
 create_numbered_branch_mocks() {
+    rm -f "$TEST_DATA_DIR"/fail-branch-feature-b* "$TEST_DATA_DIR"/slow-branch-feature-b* "$TEST_DATA_DIR"/branches-listed*
     local branch_nodes=""
     local i
     for i in 1 2 3 4 5 6 7 8 9 10; do
@@ -664,7 +665,9 @@ test_parallel_branch_fetch_keeps_all_branches() {
     fi
 }
 
-# Create an agent activity database with the schema of the hook. Each argument is a "ts|repo|branch" row.
+# Create an agent activity database with the schema of the hook. Each argument is a
+# "ts|repo|branch|touched" row. An empty repo gives a row without a repository.
+# The optional touched part is a JSON array, as the hook writes it.
 create_activity_db() {
     export AGENT_ACTIVITY_DB="${TEST_TMP_DIR}/agent-activity.db"
     rm -f "$AGENT_ACTIVITY_DB" "${AGENT_ACTIVITY_DB}-wal" "${AGENT_ACTIVITY_DB}-shm"
@@ -672,12 +675,14 @@ create_activity_db() {
         | "${SCRIPT_DIR}/agent-activity/agent-activity-hook.sh" --agent test
     sqlite3 "$AGENT_ACTIVITY_DB" "DELETE FROM events"
 
-    local row ts repo branch
+    local row ts repo branch touched raw
     for row in "$@"; do
-        IFS='|' read -r ts repo branch <<< "$row"
-        sqlite3 "$AGENT_ACTIVITY_DB" "INSERT INTO events (raw) VALUES (json_object(
-            'v', 1, 'ts', '$ts', 'agent', 'test', 'event', 'PostToolUse', 'tool', 'Bash',
-            'repo', json_object('remote', '$repo', 'branch', '$branch')))"
+        IFS='|' read -r ts repo branch touched <<< "$row"
+        raw=$(jq -cn --arg ts "$ts" --arg repo "$repo" --arg branch "$branch" --argjson touched "${touched:-null}" '
+            {v: 1, ts: $ts, agent: "test", event: "PostToolUse", tool: "Bash"}
+            + (if $repo != "" then {repo: {remote: $repo, branch: $branch}} else {} end)
+            + (if $touched != null then {touched: $touched} else {} end)')
+        sqlite3 "$AGENT_ACTIVITY_DB" "INSERT INTO events (raw) VALUES ('$raw')"
     done
 }
 
@@ -687,7 +692,6 @@ test_activity_db_limits_branch_lookup() {
     create_mock_data
     export TEST_DATA_DIR
     create_numbered_branch_mocks
-    rm -f "$TEST_DATA_DIR/branches-listed"
     create_activity_db \
         "2025-07-01T09:00:00Z|test/repo|feature/b2" \
         "2025-07-01T10:00:00Z|Test/Repo|feature/b7" \
@@ -704,7 +708,7 @@ test_activity_db_limits_branch_lookup() {
         echo "Expected no GitHub branch listing when the activity database covers the range" >&2
         return 1
     fi
-    if [[ "$output" != *"agent activity database (4 events)"* ]]; then
+    if [[ "$output" != *"agent activity database for: test/repo."* ]]; then
         echo "Expected the report to say that it uses the agent activity database" >&2
         return 1
     fi
@@ -729,7 +733,6 @@ test_activity_db_without_range_events_scans_github() {
     create_mock_data
     export TEST_DATA_DIR
     create_numbered_branch_mocks
-    rm -f "$TEST_DATA_DIR/branches-listed"
     create_activity_db "2025-06-20T10:00:00Z|test/repo|feature/b2"
 
     local output=$("${SCRIPT_DIR}/github-daily-report.sh" "2025-07-01" 2>&1 || true)
@@ -748,7 +751,6 @@ test_github_scan_flag_ignores_activity_db() {
     create_mock_data
     export TEST_DATA_DIR
     create_numbered_branch_mocks
-    rm -f "$TEST_DATA_DIR/branches-listed"
     create_activity_db "2025-07-01T09:00:00Z|test/repo|feature/b2"
 
     local output=$("${SCRIPT_DIR}/github-daily-report.sh" --github-scan "2025-07-01" 2>&1 || true)
@@ -760,13 +762,73 @@ test_github_scan_flag_ignores_activity_db() {
     [[ "$output" == *"[CHE-401]("* ]]
 }
 
+# Test: A database with events only outside the configured repositories scans GitHub
+test_activity_db_without_repo_events_scans_github() {
+    setup_mock_gh
+    create_mock_data
+    export TEST_DATA_DIR
+    create_numbered_branch_mocks
+    create_activity_db \
+        "2025-07-01T09:00:00Z||" \
+        "2025-07-01T10:00:00Z|other/repo|feature/b2"
+
+    local output=$("${SCRIPT_DIR}/github-daily-report.sh" "2025-07-01" 2>&1 || true)
+
+    cleanup_mock_gh
+
+    [ -f "$TEST_DATA_DIR/branches-listed" ] &&
+    [[ "$output" != *"agent activity database"* ]] &&
+    [[ "$output" == *"[CHE-401]("* ]] &&
+    [[ "$output" == *"[CHE-409]("* ]]
+}
+
+# Test: The database is used for a repository with events, and the other repository is scanned
+test_activity_db_decides_per_repository() {
+    setup_mock_gh
+    create_mock_data
+    export TEST_DATA_DIR
+    create_numbered_branch_mocks
+    create_activity_db "2025-07-01T09:00:00Z|test/repo-a|feature/b2"
+    export GITHUB_REPOS="test/repo-a test/repo-b"
+
+    local output=$("${SCRIPT_DIR}/github-daily-report.sh" "2025-07-01" 2>&1 || true)
+
+    cleanup_mock_gh
+
+    [ ! -f "$TEST_DATA_DIR/branches-listed-repo-a" ] &&
+    [ -f "$TEST_DATA_DIR/branches-listed-repo-b" ] &&
+    [[ "$output" == *"agent activity database for: test/repo-a."* ]] &&
+    [[ "$output" == *"[CHE-402]("* ]] &&
+    [[ "$output" == *"[CHE-401]("* ]]
+}
+
+# Test: Branches that a command touched are checked, not only the branch of its last step
+test_activity_db_reads_touched_branches() {
+    setup_mock_gh
+    create_mock_data
+    export TEST_DATA_DIR
+    create_numbered_branch_mocks
+    create_activity_db \
+        '2025-07-01T09:00:00Z|test/repo|feature/b2|[{"remote": "test/repo", "branch": "feature/b3"}, {"remote": "test/repo", "branch": "feature/b2"}]' \
+        '2025-07-01T10:00:00Z|other/repo|main|[{"remote": "Test/Repo", "branch": "feature/b6"}]'
+
+    local output=$("${SCRIPT_DIR}/github-daily-report.sh" "2025-07-01" 2>&1 || true)
+
+    cleanup_mock_gh
+
+    [ ! -f "$TEST_DATA_DIR/branches-listed" ] &&
+    [[ "$output" == *"[CHE-402]("* ]] &&
+    [[ "$output" == *"[CHE-403]("* ]] &&
+    [[ "$output" == *"[CHE-406]("* ]] &&
+    [[ "$output" != *"[CHE-401]("* ]]
+}
+
 # Test: An unreadable activity database falls back to the GitHub scan
 test_broken_activity_db_scans_github() {
     setup_mock_gh
     create_mock_data
     export TEST_DATA_DIR
     create_numbered_branch_mocks
-    rm -f "$TEST_DATA_DIR/branches-listed"
     export AGENT_ACTIVITY_DB="${TEST_TMP_DIR}/broken-activity.db"
     echo "not a database" > "$AGENT_ACTIVITY_DB"
 
@@ -1498,6 +1560,9 @@ run_test "Activity database limits the branch lookup" test_activity_db_limits_br
 run_test "Activity database without range events scans GitHub" test_activity_db_without_range_events_scans_github
 run_test "--github-scan ignores the activity database" test_github_scan_flag_ignores_activity_db
 run_test "Broken activity database scans GitHub" test_broken_activity_db_scans_github
+run_test "Activity database without repository events scans GitHub" test_activity_db_without_repo_events_scans_github
+run_test "Activity database decides per repository" test_activity_db_decides_per_repository
+run_test "Activity database reads touched branches" test_activity_db_reads_touched_branches
 run_test "GitHub timeout is retried without HTML dump" test_github_timeout_is_retried_without_html_dump
 run_test "Clipboard links Linear ticket IDs" test_clipboard_linear_id_links
 run_test "--linear-urls prints full Linear URLs" test_linear_urls_flag
