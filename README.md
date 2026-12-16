@@ -353,7 +353,35 @@ With `async: true`, the agent does not wait for the hook. Start a new Claude Cod
 
 ### Install for Codex
 
-Add the same hooks to `~/.codex/hooks.json`, with `--agent codex` in place of `--agent claude-code`. Codex asks you to trust new hooks with `/hooks`. The Codex setup is not tested yet.
+Add the hooks to `~/.codex/config.toml`. Replace `/path/to/gh-daily-report` with the path of this repository:
+
+```toml
+[[hooks.SessionStart]]
+matcher = "startup|resume"
+
+[[hooks.SessionStart.hooks]]
+type = "command"
+command = "/path/to/gh-daily-report/agent-activity/agent-activity-hook.sh --agent codex"
+async = true
+timeout = 10
+
+[[hooks.PostToolUse]]
+matcher = "^Bash$|^mcp__linear__"
+
+[[hooks.PostToolUse.hooks]]
+type = "command"
+command = "/path/to/gh-daily-report/agent-activity/agent-activity-hook.sh --agent codex"
+async = true
+timeout = 10
+```
+
+Codex can also read hooks from `~/.codex/hooks.json`. Use only one of the two files, because Codex shows a warning when both have hooks.
+
+Codex does not run a new or changed hook before you trust it. Open `/hooks` in Codex and trust the two hooks. Then start a new Codex session.
+
+Codex has no `PostToolUseFailure` event. It sends a failed command as `PostToolUse`. Codex also starts its own background sessions, for example in `~/.codex/memories`. The hook records them, but they have no GitHub repository, so the report ignores them.
+
+This setup was tested with Codex CLI 0.166.0.
 
 ### Read the data
 
