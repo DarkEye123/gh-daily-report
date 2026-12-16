@@ -46,7 +46,9 @@ The script underwent significant refactoring to add:
 
 #### Agent Activity Hook
 
-- `agent-activity/agent-activity-hook.sh` is a Claude Code and Codex hook. It is separate from the report script, and the report does not read its database yet
+- `agent-activity/agent-activity-hook.sh` is a Claude Code and Codex hook. The report reads its database only to choose the branches for commit discovery. Both scripts depend on the `events` table and its generated `ts`, `repo` and `branch` columns, so keep them in step
+- The report decides between the database and the full GitHub branch scan once, from the events in the exact report range. It reads the branches from a window that is one day wider on each side. Do not use that wider window to decide coverage: an event of the next day would then turn off the scan for a day that the database does not cover
+- The activity tests create their database with the hook, so they also check the shared schema
 - The hook must always exit 0 and must not use `set -e`. A failing hook shows errors in the agent session
 - Claude Code (tested on 2.1.348) puts a `cd` inside its working directories into the hook `cwd`. After a `cd` outside them, `cwd` goes back to the session start directory, and `git -C` never changes `cwd`. This is why the hook applies a relative `cd` only after an absolute `cd` in the same command. Applying it always gives the wrong directory for `cd ..`
 - Codex sends `turn_id` where Claude Code sends `prompt_id`, and its `tool_response` can be a string. The hook stores both as `turn_id` and `output.text`
@@ -59,7 +61,7 @@ The script underwent significant refactoring to add:
 - All variables must be properly quoted
 - Error messages should not expose sensitive information
 - The repository is public. Do not commit organization values: repository names, the Linear workspace, Slack links or colleague logins. They go in the git-ignored `.env`. Tests and docs use neutral values (`test/repo`, `example`, `otheruser`)
-- The test suite sets `REPORT_ENV_FILE=/dev/null` and its own `GITHUB_REPOS` and `LINEAR_WORKSPACE`, so the developer's `.env` does not change test results. When you add a required setting, export a test value for it at the top of `test-github-daily-report.sh`
+- The test suite sets `REPORT_ENV_FILE=/dev/null`, its own `GITHUB_REPOS` and `LINEAR_WORKSPACE`, and an `AGENT_ACTIVITY_DB` that does not exist, so the developer's `.env` and activity database do not change test results. When you add a required setting, export a test value for it at the top of `test-github-daily-report.sh`
 
 ## Truthfulness Framework
 

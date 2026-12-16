@@ -16,13 +16,15 @@ This repository contains a Bash script that builds a daily GitHub activity summa
   - [`LINEAR_WORKSPACE`](#linear_workspace)
   - [`LOOKBACK_DAYS`](#lookback_days)
   - [`LINEAR_API_KEY`](#linear_api_key)
+  - [`AGENT_ACTIVITY_DB`](#agent_activity_db)
 - [Output Structure](#output-structure)
 - [Slack and Geekbot Formatting](#slack-and-geekbot-formatting)
   - [Why not markdown lists](#why-not-markdown-lists)
   - [Markdown links](#markdown-links)
 - [Deduplication Rules](#deduplication-rules)
 - [Commit and Merge Resolution Behavior](#commit-and-merge-resolution-behavior)
-- [Agent Activity Hook](#agent-activity-hook) — prototype hook that records agent git and `gh` activity in SQLite
+- [Agent Activity Hook](#agent-activity-hook) — hook that records agent git and `gh` activity in SQLite, and how the report uses it
+  - [How the report uses the data](#how-the-report-uses-the-data)
   - [What the hook records](#what-the-hook-records)
   - [Install for Claude Code](#install-for-claude-code)
   - [Install for Codex](#install-for-codex)
@@ -35,7 +37,7 @@ This repository contains a Bash script that builds a daily GitHub activity summa
 - Collects PRs authored by the current authenticated GitHub user
 - Collects PRs where the current user submitted a formal review
 - Collects PRs where the current user only commented
-- Collects commits authored by the current user within the report date range
+- Collects commits authored by the current user within the report date range. With the [agent activity hook](#agent-activity-hook) installed, it checks only the branches where your agents worked
 - Falls back to merged PR commit history so resolved subtasks still appear after branch cleanup
 - Deduplicates activity across sections so the same PR is not repeated unnecessarily
 - Extracts `CHE-1234` style Linear ticket IDs from branch names, PR titles, commit headlines, and commit bodies
@@ -49,6 +51,7 @@ This repository contains a Bash script that builds a daily GitHub activity summa
 - `jq`
 - `curl` when using `--resolve-linear` with `LINEAR_API_KEY`
 - `pbcopy` for clipboard copy on macOS only
+- `sqlite3` 3.38 or later for the [agent activity hook](#agent-activity-hook) only. Without it, the report scans all branches on GitHub
 
 The script expects `gh` to already be authenticated:
 
@@ -112,6 +115,12 @@ Add Linear issue titles to the ticket links:
 
 ```bash
 ./github-daily-report.sh --resolve-linear 2025-06-18
+```
+
+Scan all branches on GitHub, also when the agent activity database has data for the day (see [Agent Activity Hook](#agent-activity-hook)):
+
+```bash
+./github-daily-report.sh --github-scan 2025-06-18
 ```
 
 Accepted date inputs:
@@ -191,6 +200,10 @@ With `--resolve-linear`, the script queries the Linear GraphQL API for issue tit
 export LINEAR_API_KEY="your-linear-api-key"
 ./github-daily-report.sh --resolve-linear
 ```
+
+### `AGENT_ACTIVITY_DB`
+
+The SQLite database of the agent activity hook. The hook writes it and the report reads it. Default: `~/.local/share/agent-activity/activity.db`.
 
 ## Output Structure
 
@@ -278,7 +291,19 @@ This fallback is what preserves resolved subtasks from merged work.
 
 ## Agent Activity Hook
 
-The `agent-activity/` folder has a prototype hook for AI coding agents (Claude Code and Codex). It records your git, `gh`, GitHub API and Linear API activity while the agents work. The report does not use this data yet. The plan is to use it in place of most GitHub API calls, and to keep the GitHub scan as the fallback.
+The `agent-activity/` folder has a hook for AI coding agents (Claude Code and Codex). It records your git, `gh`, GitHub API and Linear API activity while the agents work. The report uses this data to find the branches that it checks for your commits.
+
+### How the report uses the data
+
+When the database has events in the report range, the report checks only the branches where the agents ran git. It reads the branches of each repository from one day before the range to one day after it, because the range is in UTC. It still gets the commits from GitHub and filters them by author date, so the report text is the same.
+
+The report scans all branches on GitHub when one of these is true:
+
+- The database does not exist, or `sqlite3` is not installed
+- The database has no events in the report range, for example for a day of work on another machine
+- You pass `--github-scan`
+
+The other sections (created PRs, reviews, comments and merged PRs) always come from GitHub.
 
 ### What the hook records
 
