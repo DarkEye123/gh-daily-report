@@ -44,6 +44,15 @@ The script underwent significant refactoring to add:
 - Commit discovery must list all branches. The GitHub `refs` order `TAG_COMMIT_DATE` does not sort branches by commit date, so you cannot stop at the first old branch
 - The per-branch commit queries run in parallel, in batches of 8. Each job writes only its own payload file. Merge the payloads into `commits.json` one at a time after the `wait`, because that merge is a read-modify-write step
 
+#### Agent Activity Hook
+
+- `agent-activity/agent-activity-hook.sh` is a Claude Code and Codex hook. It is separate from the report script, and the report does not read its database yet
+- The hook must always exit 0 and must not use `set -e`. A failing hook shows errors in the agent session
+- Claude Code (tested on 2.1.348) puts a `cd` inside its working directories into the hook `cwd`. After a `cd` outside them, `cwd` goes back to the session start directory, and `git -C` never changes `cwd`. This is why the hook applies a relative `cd` only after an absolute `cd` in the same command. Applying it always gives the wrong directory for `cd ..`
+- Codex sends `turn_id` where Claude Code sends `prompt_id`, and its `tool_response` can be a string. The hook stores both as `turn_id` and `output.text`
+- The table columns are generated from the `raw` JSON column. `CREATE TABLE IF NOT EXISTS` does not change a table that exists, so a new column needs a migration for existing databases
+- Parallel hooks write at the same time. The busy timeout of `sqlite3` keeps every row; the parallel test fails without it
+
 #### Security Considerations
 
 - Linear ticket IDs must be validated with regex `^CHE(V4)?-[0-9]+$`
@@ -175,6 +184,7 @@ Examples:
 8. Test merged PR resolution fallback when source branches are unavailable
 9. Test commit ticket extraction from commit message subtasks
 10. Run the test suite: `./test-github-daily-report.sh`
+11. When you change the agent activity hook, run `./agent-activity/test-agent-activity-hook.sh`
 
 ### Compatibility Notes
 

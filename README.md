@@ -2,6 +2,34 @@
 
 This repository contains a Bash script that builds a daily GitHub activity summary from the GitHub CLI. It reports PRs you opened, PRs you reviewed or commented on, and commit or merge-resolution work tied to branches and Linear tickets.
 
+## Contents
+
+- [What It Does](#what-it-does)
+- [Requirements](#requirements)
+- [Installation](#installation)
+- [Usage](#usage)
+- [Date Behavior](#date-behavior)
+- [Configuration](#configuration)
+  - [`GITHUB_REPOS`](#github_repos)
+  - [`GITHUB_REPOS_FULL`](#github_repos_full)
+  - [Repository selection](#repository-selection)
+  - [`LINEAR_WORKSPACE`](#linear_workspace)
+  - [`LOOKBACK_DAYS`](#lookback_days)
+  - [`LINEAR_API_KEY`](#linear_api_key)
+- [Output Structure](#output-structure)
+- [Slack and Geekbot Formatting](#slack-and-geekbot-formatting)
+  - [Why not markdown lists](#why-not-markdown-lists)
+  - [Markdown links](#markdown-links)
+- [Deduplication Rules](#deduplication-rules)
+- [Commit and Merge Resolution Behavior](#commit-and-merge-resolution-behavior)
+- [Agent Activity Hook](#agent-activity-hook) — prototype hook that records agent git and `gh` activity in SQLite
+  - [What the hook records](#what-the-hook-records)
+  - [Install for Claude Code](#install-for-claude-code)
+  - [Install for Codex](#install-for-codex)
+  - [Read the data](#read-the-data)
+- [Testing](#testing)
+- [Notes](#notes)
+
 ## What It Does
 
 - Collects PRs authored by the current authenticated GitHub user
@@ -248,12 +276,84 @@ The commits section is branch-oriented rather than commit-oriented when branch c
 
 This fallback is what preserves resolved subtasks from merged work.
 
+## Agent Activity Hook
+
+The `agent-activity/` folder has a prototype hook for AI coding agents (Claude Code and Codex). It records your git, `gh`, GitHub API and Linear API activity while the agents work. The report does not use this data yet. The plan is to use it in place of most GitHub API calls, and to keep the GitHub scan as the fallback.
+
+### What the hook records
+
+The hook stores one row in a local SQLite database for each of these events:
+
+- A new agent session (`SessionStart`)
+- A Bash command that calls `git`, `gh`, `api.github.com` or `api.linear.app`, also when the command fails
+- An MCP tool call that the hook config sends to the hook, for example `mcp__linear__.*`
+
+The `raw` column keeps the full event as JSON:
+
+- The command or the MCP tool input
+- The first 2048 characters of each output stream
+- The agent and the session
+- The repository, branch and HEAD commit of the directory where the command ran
+
+The hook does not hide secrets. The database is for your local use only.
+
+The default database is `~/.local/share/agent-activity/activity.db`. Set `AGENT_ACTIVITY_DB` to use a different file.
+
+The hook needs `jq` and `sqlite3` 3.38 or later. When one of them is missing, the hook records nothing. The hook always exits with 0, so it does not stop the agent.
+
+### Install for Claude Code
+
+Add the hooks to `~/.claude/settings.json`. Replace `/path/to/gh-daily-report` with the path of this repository:
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [{ "type": "command", "command": "/path/to/gh-daily-report/agent-activity/agent-activity-hook.sh --agent claude-code", "async": true }] }
+    ],
+    "PostToolUse": [
+      { "matcher": "Bash|mcp__linear__.*", "hooks": [{ "type": "command", "command": "/path/to/gh-daily-report/agent-activity/agent-activity-hook.sh --agent claude-code", "async": true }] }
+    ],
+    "PostToolUseFailure": [
+      { "matcher": "Bash|mcp__linear__.*", "hooks": [{ "type": "command", "command": "/path/to/gh-daily-report/agent-activity/agent-activity-hook.sh --agent claude-code", "async": true }] }
+    ]
+  }
+}
+```
+
+With `async: true`, the agent does not wait for the hook. Start a new Claude Code session after you change the settings.
+
+### Install for Codex
+
+Add the same hooks to `~/.codex/hooks.json`, with `--agent codex` in place of `--agent claude-code`. Codex asks you to trust new hooks with `/hooks`. The Codex setup is not tested yet.
+
+### Read the data
+
+Show the activity of today:
+
+```bash
+sqlite3 -header ~/.local/share/agent-activity/activity.db \
+  "SELECT datetime(ts, 'localtime') AS time, agent, repo, branch,
+          json_extract(raw, '$.input.command') AS command
+   FROM events
+   WHERE date(ts, 'localtime') = date('now', 'localtime')
+   ORDER BY id"
+```
+
+The `ts` column is in UTC. Use `'localtime'` as in the example to get your local day.
+
 ## Testing
 
 Run the test suite with:
 
 ```bash
 ./test-github-daily-report.sh
+```
+
+Run the tests of the agent activity hook with:
+
+```bash
+./agent-activity/test-agent-activity-hook.sh
 ```
 
 ## Notes
