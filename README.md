@@ -2,12 +2,42 @@
 
 This repository contains a Bash script that builds a daily GitHub activity summary from the GitHub CLI. It reports PRs you opened, PRs you reviewed or commented on, and commit or merge-resolution work tied to branches and Linear tickets.
 
+## Contents
+
+- [What It Does](#what-it-does)
+- [Requirements](#requirements)
+- [Installation](#installation)
+- [Usage](#usage)
+- [Date Behavior](#date-behavior)
+- [Configuration](#configuration)
+  - [`GITHUB_REPOS`](#github_repos)
+  - [`GITHUB_REPOS_FULL`](#github_repos_full)
+  - [Repository selection](#repository-selection)
+  - [`LINEAR_WORKSPACE`](#linear_workspace)
+  - [`LOOKBACK_DAYS`](#lookback_days)
+  - [`LINEAR_API_KEY`](#linear_api_key)
+  - [`AGENT_ACTIVITY_DB`](#agent_activity_db)
+- [Output Structure](#output-structure)
+- [Slack and Geekbot Formatting](#slack-and-geekbot-formatting)
+  - [Why not markdown lists](#why-not-markdown-lists)
+  - [Markdown links](#markdown-links)
+- [Deduplication Rules](#deduplication-rules)
+- [Commit and Merge Resolution Behavior](#commit-and-merge-resolution-behavior)
+- [Agent Activity Hook](#agent-activity-hook) — hook that records agent git and `gh` activity in SQLite, and how the report uses it
+  - [How the report uses the data](#how-the-report-uses-the-data)
+  - [What the hook records](#what-the-hook-records)
+  - [Install for Claude Code](#install-for-claude-code)
+  - [Install for Codex](#install-for-codex)
+  - [Read the data](#read-the-data)
+- [Testing](#testing)
+- [Notes](#notes)
+
 ## What It Does
 
 - Collects PRs authored by the current authenticated GitHub user
 - Collects PRs where the current user submitted a formal review
 - Collects PRs where the current user only commented
-- Collects commits authored by the current user within the report date range
+- Collects commits authored by the current user within the report date range. With the [agent activity hook](#agent-activity-hook) installed, it checks only the branches where your agents worked
 - Falls back to merged PR commit history so resolved subtasks still appear after branch cleanup
 - Deduplicates activity across sections so the same PR is not repeated unnecessarily
 - Extracts `CHE-1234` style Linear ticket IDs from branch names, PR titles, commit headlines, and commit bodies
@@ -21,6 +51,7 @@ This repository contains a Bash script that builds a daily GitHub activity summa
 - `jq`
 - `curl` when using `--resolve-linear` with `LINEAR_API_KEY`
 - `pbcopy` for clipboard copy on macOS only
+- `sqlite3` 3.38 or later for the [agent activity hook](#agent-activity-hook) only. Without it, the report scans all branches on GitHub
 
 The script expects `gh` to already be authenticated:
 
@@ -84,6 +115,12 @@ Add Linear issue titles to the ticket links:
 
 ```bash
 ./github-daily-report.sh --resolve-linear 2025-06-18
+```
+
+Scan all branches on GitHub, also when the agent activity database has data for the day (see [Agent Activity Hook](#agent-activity-hook)):
+
+```bash
+./github-daily-report.sh --github-scan 2025-06-18
 ```
 
 Accepted date inputs:
@@ -163,6 +200,10 @@ With `--resolve-linear`, the script queries the Linear GraphQL API for issue tit
 export LINEAR_API_KEY="your-linear-api-key"
 ./github-daily-report.sh --resolve-linear
 ```
+
+### `AGENT_ACTIVITY_DB`
+
+The SQLite database of the agent activity hook. The hook writes it and the report reads it. Default: `~/.local/share/agent-activity/activity.db`. The hook does not read `.env`, so when you set a different file here, also set it for the hook (see [What the hook records](#what-the-hook-records)).
 
 ## Output Structure
 
@@ -248,12 +289,99 @@ The commits section is branch-oriented rather than commit-oriented when branch c
 
 This fallback is what preserves resolved subtasks from merged work.
 
+## Agent Activity Hook
+
+The `agent-activity/` folder has a hook for AI coding agents (Claude Code and Codex). It records your git, `gh`, GitHub API and Linear API activity while the agents work. The report uses this data to find the branches that it checks for your commits.
+
+### How the report uses the data
+
+The report decides for each repository. When the database has events of a repository in the report range, the report checks only the branches of that repository where the agents worked. It reads these branches from one day before the range to one day after it, because the range is in UTC. It still gets the commits from GitHub and filters them by author date. The report header names the repositories that used the database.
+
+The report scans all branches of a repository on GitHub when one of these is true:
+
+- The database does not exist, or `sqlite3` is not installed
+- The database has no events of that repository in the report range, for example for a day of work on another machine
+- You pass `--github-scan`
+
+In a repository with agent events, the report does not see commits on other branches, for example commits that you made by hand on a branch that no agent used. Pass `--github-scan` for such a day.
+
+The other sections (created PRs, reviews, comments and merged PRs) always come from GitHub.
+
+### What the hook records
+
+The hook stores one row in a local SQLite database for each of these events:
+
+- A new agent session (`SessionStart`)
+- A Bash command that calls `git`, `gh`, `api.github.com` or `api.linear.app`, also when the command fails
+- An MCP tool call that the hook config sends to the hook, for example `mcp__linear__.*`
+
+The `raw` column keeps the full event as JSON:
+
+- The command or the MCP tool input
+- The first 2048 characters of each output stream
+- The agent and the session
+- The repository, branch and HEAD commit of the directory where the command ran
+- The branches that the command touched: for each repository of the command, its current branch and the branches with a new commit. This keeps a branch that the command committed on and then left
+
+The hook does not hide secrets. Only your user can read the database folder and file that the hook creates. The database is for your local use only.
+
+The default database is `~/.local/share/agent-activity/activity.db`. To use a different file, set `AGENT_ACTIVITY_DB` in the environment of the agent (for example in the hook `command`) and for the report. The hook does not read the `.env` file.
+
+The hook needs `jq` and `sqlite3` 3.38 or later. When one of them is missing, the hook records nothing. The hook always exits with 0, so it does not stop the agent.
+
+### Install for Claude Code
+
+Add the hooks to `~/.claude/settings.json`. Replace `/path/to/gh-daily-report` with the path of this repository:
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [{ "type": "command", "command": "/path/to/gh-daily-report/agent-activity/agent-activity-hook.sh --agent claude-code", "async": true }] }
+    ],
+    "PostToolUse": [
+      { "matcher": "Bash|mcp__linear__.*", "hooks": [{ "type": "command", "command": "/path/to/gh-daily-report/agent-activity/agent-activity-hook.sh --agent claude-code", "async": true }] }
+    ],
+    "PostToolUseFailure": [
+      { "matcher": "Bash|mcp__linear__.*", "hooks": [{ "type": "command", "command": "/path/to/gh-daily-report/agent-activity/agent-activity-hook.sh --agent claude-code", "async": true }] }
+    ]
+  }
+}
+```
+
+With `async: true`, the agent does not wait for the hook. Start a new Claude Code session after you change the settings.
+
+### Install for Codex
+
+Add the same hooks to `~/.codex/hooks.json`, with `--agent codex` in place of `--agent claude-code`. Codex asks you to trust new hooks with `/hooks`. The Codex setup is not tested yet.
+
+### Read the data
+
+Show the activity of today:
+
+```bash
+sqlite3 -header ~/.local/share/agent-activity/activity.db \
+  "SELECT datetime(ts, 'localtime') AS time, agent, repo, branch,
+          json_extract(raw, '$.input.command') AS command
+   FROM events
+   WHERE date(ts, 'localtime') = date('now', 'localtime')
+   ORDER BY id"
+```
+
+The `ts` column is in UTC. Use `'localtime'` as in the example to get your local day.
+
 ## Testing
 
 Run the test suite with:
 
 ```bash
 ./test-github-daily-report.sh
+```
+
+Run the tests of the agent activity hook with:
+
+```bash
+./agent-activity/test-agent-activity-hook.sh
 ```
 
 ## Notes

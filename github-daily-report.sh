@@ -23,6 +23,7 @@ RESOLVE_LINEAR=false
 LINEAR_URLS=false
 LINEAR_LINKS=true
 USE_FULL_REPOS=false
+FORCE_GITHUB_SCAN=false
 CLI_REPOS=""
 RAW_DATE=""
 for argument in "$@"; do
@@ -34,6 +35,8 @@ for argument in "$@"; do
         LINEAR_LINKS=false
     elif [ "$argument" = "--full" ]; then
         USE_FULL_REPOS=true
+    elif [ "$argument" = "--github-scan" ]; then
+        FORCE_GITHUB_SCAN=true
     elif [[ "$argument" == --repos=* ]]; then
         CLI_REPOS="${argument#--repos=}"
     elif [ -z "$RAW_DATE" ]; then
@@ -626,10 +629,91 @@ query($owner: String!, $name: String!, $branch: String!, $since: GitTimestamp!) 
 }
 EOF
 
-# Search for commits in each repository: list branches, fetch their commits in parallel, then filter them in order
+# Search for commits in each repository: find the branches, fetch their commits in parallel, then filter them in order
 : > "$TEMP_DIR/branch_fetches.tsv"
 branch_fetch_count=0
-for repo in $GITHUB_REPOS; do
+
+queue_branch_commit_fetch() {
+    local repo="$1"
+    local branch_name="$2"
+    local branch_payload_file
+
+    branch_fetch_count=$((branch_fetch_count + 1))
+    branch_payload_file="$TEMP_DIR/branch_commits_${branch_fetch_count}.json"
+    printf '%s\t%s\t%s\n' "$branch_payload_file" "$repo" "$branch_name" >> "$TEMP_DIR/branch_fetches.tsv"
+    (
+        gh api graphql \
+            -f query="$COMMITS_BY_BRANCH_QUERY" \
+            -F owner="$(echo "$repo" | cut -d'/' -f1)" \
+            -F name="$(echo "$repo" | cut -d'/' -f2)" \
+            -F branch="refs/heads/${branch_name}" \
+            -F since="$START_OF_RANGE" > "$branch_payload_file" 2>/dev/null \
+            || touch "${branch_payload_file}.failed"
+    ) &
+    # ponytail: waits for each batch of 8, a job pool would keep 8 running if speed matters more
+    if [ $((branch_fetch_count % 8)) -eq 0 ]; then
+        wait
+    fi
+}
+
+# The agent activity hook (agent-activity/) records the branches where the agents ran git.
+# For each repository with events in the report range, check only those branches.
+# Scan all branches on GitHub for the other repositories (no agent work there,
+# another machine, hook not installed).
+AGENT_ACTIVITY_DB="${AGENT_ACTIVITY_DB:-$HOME/.local/share/agent-activity/activity.db}"
+
+query_activity_db() {
+    sqlite3 -readonly -cmd ".timeout 5000" "$AGENT_ACTIVITY_DB" "$1" 2>/dev/null || true
+}
+
+# One row for each repository and branch of an event: the directory of its last
+# step, plus the branches that the command touched.
+ACTIVITY_BRANCH_ROWS="
+    SELECT repo, branch, ts FROM events
+    UNION ALL
+    SELECT json_extract(touched.value, '\$.remote'), json_extract(touched.value, '\$.branch'), events.ts
+    FROM events, json_each(events.raw, '\$.touched') AS touched"
+
+count_activity_events() {
+    query_activity_db "
+        SELECT count(*) FROM (${ACTIVITY_BRANCH_ROWS})
+        WHERE lower(repo) = lower('$1') AND ts BETWEEN '${START_OF_RANGE}' AND '${END_OF_RANGE}'"
+}
+
+# Widen the window by one day on each side, because the report range is in UTC and the work is in local time.
+list_activity_branches() {
+    query_activity_db "
+        SELECT DISTINCT branch FROM (${ACTIVITY_BRANCH_ROWS})
+        WHERE lower(repo) = lower('$1') AND branch IS NOT NULL AND branch != 'HEAD'
+          AND ts BETWEEN strftime('%Y-%m-%dT%H:%M:%SZ', '${START_OF_RANGE}', '-1 day')
+                     AND strftime('%Y-%m-%dT%H:%M:%SZ', '${END_OF_RANGE}', '+1 day')
+        ORDER BY branch"
+}
+
+github_scan_repos="$GITHUB_REPOS"
+activity_repos=""
+if [ "$FORCE_GITHUB_SCAN" = false ] && command -v sqlite3 >/dev/null 2>&1 && [ -f "$AGENT_ACTIVITY_DB" ]; then
+    github_scan_repos=""
+    for repo in $GITHUB_REPOS; do
+        activity_event_count=$(count_activity_events "$repo")
+        case "$activity_event_count" in
+            '' | *[!0-9]*) activity_event_count=0 ;;
+        esac
+        if [ "$activity_event_count" -eq 0 ]; then
+            github_scan_repos="${github_scan_repos} ${repo}"
+            continue
+        fi
+        activity_repos="${activity_repos} ${repo}"
+        while IFS= read -r branch_name; do
+            [ -n "$branch_name" ] && queue_branch_commit_fetch "$repo" "$branch_name"
+        done <<< "$(list_activity_branches "$repo")"
+    done
+fi
+if [ -n "$activity_repos" ]; then
+    echo -e "${YELLOW}    Using branches from the agent activity database for:${activity_repos}. Pass --github-scan to scan all branches.${NC}"
+fi
+
+for repo in $github_scan_repos; do
     owner="$(echo "$repo" | cut -d'/' -f1)"
     name="$(echo "$repo" | cut -d'/' -f2)"
     cursor=""
@@ -679,22 +763,7 @@ for repo in $GITHUB_REPOS; do
                     continue
                 fi
 
-                branch_fetch_count=$((branch_fetch_count + 1))
-                branch_payload_file="$TEMP_DIR/branch_commits_${branch_fetch_count}.json"
-                printf '%s\t%s\t%s\n' "$branch_payload_file" "$repo" "$branch_name" >> "$TEMP_DIR/branch_fetches.tsv"
-                (
-                    gh api graphql \
-                        -f query="$COMMITS_BY_BRANCH_QUERY" \
-                        -F owner="$owner" \
-                        -F name="$name" \
-                        -F branch="refs/heads/${branch_name}" \
-                        -F since="$START_OF_RANGE" > "$branch_payload_file" 2>/dev/null \
-                        || touch "${branch_payload_file}.failed"
-                ) &
-                # ponytail: waits for each batch of 8, a job pool would keep 8 running if speed matters more
-                if [ $((branch_fetch_count % 8)) -eq 0 ]; then
-                    wait
-                fi
+                queue_branch_commit_fetch "$repo" "$branch_name"
             done <<< "$branch_names"
         fi
 
