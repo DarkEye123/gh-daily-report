@@ -35,6 +35,9 @@ trap 'rm -rf "$TEST_TMP_DIR"' EXIT
 # Keep tests independent of the developer's agent activity database
 export AGENT_ACTIVITY_DB="${TEST_TMP_DIR}/no-agent-activity.db"
 
+# Keep tests independent of the developer's cached GitHub user
+export GITHUB_USER_CACHE="${TEST_TMP_DIR}/github-user-cache/github-user"
+
 # Function to run a test
 run_test() {
     local test_name="$1"
@@ -67,7 +70,12 @@ setup_mock_gh() {
 
 # Parse the command
 if [ "$1" = "api" ] && [ "$2" = "user" ]; then
-    if [[ "$*" == *"--jq"* ]]; then
+    if [ -n "$USER_CALLS_FILE" ]; then
+        echo "$*" >> "$USER_CALLS_FILE"
+    fi
+    if [[ "$*" == *"@tsv"* ]]; then
+        printf 'testuser\tTest User\n'
+    elif [[ "$*" == *"--jq"* ]]; then
         if [[ "$*" == *".name"* ]]; then
             echo "Test User"
         else
@@ -118,6 +126,7 @@ if [ "$1" = "api" ] && [ "$2" = "graphql" ]; then
     done
 
     if [[ "$*" == *"mergedBy"* ]]; then
+        touch "$TEST_DATA_DIR/merged-searched"
         cat "$TEST_DATA_DIR/merged-pr-search-graphql.json"
     elif [[ "$*" == *".data.search.nodes"* ]]; then
         echo "[]"
@@ -155,7 +164,10 @@ fi
 
 if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
     # Return mock PR view data
-    if [[ "$*" == *"--json number,title,url,headRefName,commits"* ]]; then
+    pr_selector_slug="${3//\//-}"
+    if [ -f "$TEST_DATA_DIR/pr-view-${pr_selector_slug}.json" ]; then
+        cat "$TEST_DATA_DIR/pr-view-${pr_selector_slug}.json"
+    elif [[ "$*" == *"--json number,title,url,headRefName,commits"* ]]; then
         cat "$TEST_DATA_DIR/merged-pr-view.json"
     elif [[ "$*" == *"-q"* ]]; then
         echo "feature/test-branch"
@@ -841,6 +853,148 @@ test_broken_activity_db_scans_github() {
 }
 
 # Test: A GitHub timeout page is retried, and a lasting timeout gives a short error without the HTML page
+# Add one agent command with its output to the activity database of create_activity_db
+add_activity_command_event() {
+    local ts="$1" repo="$2" branch="$3" command="$4" stdout="$5"
+    local raw
+    raw=$(jq -cn --arg ts "$ts" --arg repo "$repo" --arg branch "$branch" --arg command "$command" --arg stdout "$stdout" '
+        {v: 1, ts: $ts, agent: "test", event: "PostToolUse", tool: "Bash",
+         repo: {remote: $repo, branch: $branch}, input: {command: $command}, output: {stdout: $stdout}}')
+    sqlite3 "$AGENT_ACTIVITY_DB" "INSERT INTO events (raw) VALUES ('${raw//\'/\'\'}')"
+}
+
+write_created_pr_view() {
+    local file_slug="$1" number="$2" repo="$3" branch="$4" created_at="$5"
+    jq -n --argjson number "$number" --arg repo "$repo" --arg branch "$branch" --arg created_at "$created_at" '
+        {number: $number, title: ("feat: work " + ($number | tostring)),
+         url: ("https://github.com/" + $repo + "/pull/" + ($number | tostring)),
+         headRefName: $branch, author: {login: "testuser"}, createdAt: $created_at}' \
+        > "$TEST_DATA_DIR/pr-view-${file_slug}.json"
+}
+
+# Test: Created PRs come from `gh pr create` events of the activity database, without GitHub search
+test_activity_db_reads_created_prs() {
+    setup_mock_gh
+    create_mock_data
+    export TEST_DATA_DIR
+    rm -f "$TEST_DATA_DIR"/pr-view-*.json "$TEST_DATA_DIR/merged-searched"
+    export AUTHORED_SEARCH_CALLS_FILE="$TEST_DATA_DIR/authored-search-calls.txt"
+    : > "$AUTHORED_SEARCH_CALLS_FILE"
+    create_activity_db
+    add_activity_command_event "2025-07-01T09:00:00Z" "test/repo" "feature/CHE-501-url" \
+        'gh pr create --title "feat: work 501" --body-file /tmp/body.md' \
+        $'https://github.com/test/repo/pull/501\n'
+    add_activity_command_event "2025-07-01T10:00:00Z" "test/repo" "main" \
+        'gh pr create --head feature/CHE-502-cut --title "feat: work 502" 2>&1 | tail -2' \
+        '  - See `gh event listen --help` for other event types.'
+    add_activity_command_event "2025-07-01T11:00:00Z" "test/repo" "main" \
+        'gh pr create --repo other/repo --title "feat: other"' \
+        $'https://github.com/other/repo/pull/503\n'
+    add_activity_command_event "2025-06-20T10:00:00Z" "test/repo" "feature/CHE-504-old-event" \
+        'gh pr create --title "feat: work 504"' \
+        $'https://github.com/test/repo/pull/504\n'
+    add_activity_command_event "2025-07-01T12:00:00Z" "test/repo" "feature/CHE-505-old-pr" \
+        'gh pr create --title "feat: work 505"' \
+        'a pull request for branch "feature/CHE-505-old-pr" already exists'
+    write_created_pr_view "501" 501 "test/repo" "feature/CHE-501-url" "2025-07-01T09:00:00Z"
+    write_created_pr_view "feature-CHE-502-cut" 502 "test/repo" "feature/CHE-502-cut" "2025-07-01T10:00:00Z"
+    write_created_pr_view "503" 503 "other/repo" "feature/CHE-503" "2025-07-01T11:00:00Z"
+    write_created_pr_view "504" 504 "test/repo" "feature/CHE-504-old-event" "2025-07-01T08:00:00Z"
+    write_created_pr_view "feature-CHE-505-old-pr" 505 "test/repo" "feature/CHE-505-old-pr" "2025-06-01T10:00:00Z"
+
+    local output=$("${SCRIPT_DIR}/github-daily-report.sh" "2025-07-01" 2>&1 || true)
+    local search_calls=$(cat "$AUTHORED_SEARCH_CALLS_FILE")
+
+    rm -f "$TEST_DATA_DIR"/pr-view-*.json
+    unset AUTHORED_SEARCH_CALLS_FILE
+    cleanup_mock_gh
+
+    if [ -n "$search_calls" ]; then
+        echo "Expected no GitHub search for created PRs in a repository with database events" >&2
+        return 1
+    fi
+    if [[ "$output" != *"[CHE-501]("*"[PR #501]"* ]] || [[ "$output" != *"[CHE-502]("*"[PR #502]"* ]]; then
+        echo "Expected PR #501 from the output URL and PR #502 from the --head branch" >&2
+        return 1
+    fi
+    if [[ "$output" == *"PR #503"* ]] || [[ "$output" == *"PR #504"* ]] || [[ "$output" == *"PR #505"* ]]; then
+        echo "Expected no PR of another repository, of an event out of range or created before the range" >&2
+        return 1
+    fi
+}
+
+# Test: Merged PRs come from `gh pr merge` events of the activity database, without GitHub search
+test_activity_db_reads_merged_prs() {
+    setup_mock_gh
+    create_mock_data
+    export TEST_DATA_DIR
+    rm -f "$TEST_DATA_DIR"/pr-view-*.json "$TEST_DATA_DIR/merged-searched"
+    create_activity_db
+    add_activity_command_event "2025-07-01T13:00:00Z" "test/repo" "main" \
+        'cd /work/repo && gh pr merge 601 --squash 2>&1 | grep -v hint' ''
+    add_activity_command_event "2025-07-01T14:00:00Z" "test/repo" "main" \
+        'gh pr merge 602 --squash' ''
+    local number merged_by ticket
+    for number in 601 602; do
+        merged_by="testuser"
+        ticket="CHE-603"
+        if [ "$number" = "602" ]; then
+            merged_by="otheruser"
+            ticket="CHE-604"
+        fi
+        jq -n --argjson number "$number" --arg merged_by "$merged_by" --arg ticket "$ticket" '
+            {number: $number, title: "feat: merged work", url: ("https://github.com/test/repo/pull/" + ($number | tostring)),
+             headRefName: ("feature/CHE-" + ($number | tostring) + "-merged"),
+             mergedAt: "2025-07-01T13:00:00Z", mergedBy: {login: $merged_by},
+             commits: [{oid: ("oid" + ($number | tostring)), messageHeadline: ("feat: " + $ticket + " subtask"), messageBody: "",
+                        authoredDate: "2025-06-30T09:00:00Z",
+                        authors: [{login: "testuser", name: "Test User", email: "test@example.com"}]}]}' \
+            > "$TEST_DATA_DIR/pr-view-${number}.json"
+    done
+
+    local output=$("${SCRIPT_DIR}/github-daily-report.sh" "2025-07-01" 2>&1 || true)
+    local has_searched_merged_prs=false
+    [ -f "$TEST_DATA_DIR/merged-searched" ] && has_searched_merged_prs=true
+    rm -f "$TEST_DATA_DIR"/pr-view-*.json "$TEST_DATA_DIR/merged-searched"
+
+    cleanup_mock_gh
+
+    if [ "$has_searched_merged_prs" = true ]; then
+        echo "Expected no GitHub search for merged PRs in a repository with database events" >&2
+        return 1
+    fi
+    if [[ "$output" != *"[CHE-601]("*"merged PR with 1 historical commits"*"[CHE-603]("* ]]; then
+        echo "Expected the merged PR #601 with its subtask CHE-603" >&2
+        return 1
+    fi
+    if [[ "$output" == *"CHE-602"* ]] || [[ "$output" == *"CHE-604"* ]]; then
+        echo "Expected no PR that another user merged" >&2
+        return 1
+    fi
+}
+
+# Test: The GitHub user is loaded once and then read from the cache file
+test_github_user_is_cached() {
+    setup_mock_gh
+    create_mock_data
+    export TEST_DATA_DIR
+    export GITHUB_USER_CACHE="${TEST_DATA_DIR}/user-cache/github-user"
+    export USER_CALLS_FILE="$TEST_DATA_DIR/user-calls.txt"
+    rm -f "$GITHUB_USER_CACHE" "$USER_CALLS_FILE"
+
+    "${SCRIPT_DIR}/github-daily-report.sh" "2025-07-01" >/dev/null 2>&1 || true
+    local output=$("${SCRIPT_DIR}/github-daily-report.sh" "2025-07-01" 2>&1 || true)
+    local user_calls=$(wc -l < "$USER_CALLS_FILE" | tr -d ' ')
+    local cached_user=$(cat "$GITHUB_USER_CACHE")
+
+    unset USER_CALLS_FILE
+    cleanup_mock_gh
+
+    [ "$user_calls" = "1" ] &&
+    [ "$cached_user" = $'testuser\tTest User' ] &&
+    [[ "$output" == *"Current user: testuser"* ]]
+}
+
 test_github_timeout_is_retried_without_html_dump() {
     setup_mock_gh
     create_mock_data
@@ -1563,6 +1717,9 @@ run_test "Broken activity database scans GitHub" test_broken_activity_db_scans_g
 run_test "Activity database without repository events scans GitHub" test_activity_db_without_repo_events_scans_github
 run_test "Activity database decides per repository" test_activity_db_decides_per_repository
 run_test "Activity database reads touched branches" test_activity_db_reads_touched_branches
+run_test "Activity database reads created PRs" test_activity_db_reads_created_prs
+run_test "Activity database reads merged PRs" test_activity_db_reads_merged_prs
+run_test "GitHub user is cached" test_github_user_is_cached
 run_test "GitHub timeout is retried without HTML dump" test_github_timeout_is_retried_without_html_dump
 run_test "Clipboard links Linear ticket IDs" test_clipboard_linear_id_links
 run_test "--linear-urls prints full Linear URLs" test_linear_urls_flag

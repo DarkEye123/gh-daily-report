@@ -316,9 +316,34 @@ gh_with_retry() {
     return 1
 }
 
-# Get current user
-CURRENT_USER=$(gh_with_retry "loading your GitHub user" api user --jq '.login')
-CURRENT_USER_NAME=$(gh api user --jq '.name // ""' 2>/dev/null || echo "")
+# Run a command in the background with its output in a file, 8 at a time.
+# A failed command leaves a <file>.failed marker. Call `wait` before you read the files.
+background_job_count=0
+start_background_job() {
+    local output_file="$1"
+    shift
+    ( "$@" > "$output_file" 2>/dev/null || touch "${output_file}.failed" ) &
+    background_job_count=$((background_job_count + 1))
+    # ponytail: waits for each batch of 8, a job pool would keep 8 running if speed matters more
+    if [ $((background_job_count % 8)) -eq 0 ]; then
+        wait
+    fi
+}
+
+# The GitHub user rarely changes, so keep it in a cache file. Delete the file after you change the GitHub account.
+GITHUB_USER_CACHE="${GITHUB_USER_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/gh-daily-report/github-user}"
+CURRENT_USER=""
+CURRENT_USER_NAME=""
+if [ -f "$GITHUB_USER_CACHE" ]; then
+    IFS=$'\t' read -r CURRENT_USER CURRENT_USER_NAME < "$GITHUB_USER_CACHE" || true
+fi
+if [ -z "$CURRENT_USER" ]; then
+    github_user_line=$(gh_with_retry "loading your GitHub user" api user --jq '[.login, (.name // "")] | @tsv')
+    IFS=$'\t' read -r CURRENT_USER CURRENT_USER_NAME <<< "$github_user_line"
+    if mkdir -p "$(dirname "$GITHUB_USER_CACHE")" 2>/dev/null; then
+        printf '%s\n' "$github_user_line" > "$GITHUB_USER_CACHE" 2>/dev/null || true
+    fi
+fi
 echo -e "${PURPLE}Current user: ${CURRENT_USER}${NC}"
 
 # Temporary directory for storing results
@@ -366,6 +391,77 @@ mark_branch_seen() {
 
 echo -e "\n${YELLOW}Fetching your GitHub activity...${NC}"
 
+# The agent activity hook (agent-activity/) records the git and gh commands of the agents.
+# For each repository with events in the report range, read the created PRs, the merged PRs
+# and the branches for commit discovery from the database.
+# Use GitHub search for the other repositories (no agent work there, another machine, hook not installed).
+AGENT_ACTIVITY_DB="${AGENT_ACTIVITY_DB:-$HOME/.local/share/agent-activity/activity.db}"
+
+query_activity_db() {
+    sqlite3 -readonly -cmd ".timeout 5000" "$AGENT_ACTIVITY_DB" "$1" 2>/dev/null || true
+}
+
+# One row for each repository and branch of an event: the directory of its last
+# step, plus the branches that the command touched.
+ACTIVITY_BRANCH_ROWS="
+    SELECT repo, branch, ts FROM events
+    UNION ALL
+    SELECT json_extract(touched.value, '\$.remote'), json_extract(touched.value, '\$.branch'), events.ts
+    FROM events, json_each(events.raw, '\$.touched') AS touched"
+
+count_activity_events() {
+    query_activity_db "
+        SELECT count(*) FROM (${ACTIVITY_BRANCH_ROWS})
+        WHERE lower(repo) = lower('$1') AND ts BETWEEN '${START_OF_RANGE}' AND '${END_OF_RANGE}'"
+}
+
+github_scan_repos="$GITHUB_REPOS"
+activity_repos=""
+if [ "$FORCE_GITHUB_SCAN" = false ] && command -v sqlite3 >/dev/null 2>&1 && [ -f "$AGENT_ACTIVITY_DB" ]; then
+    github_scan_repos=""
+    for repo in $GITHUB_REPOS; do
+        activity_event_count=$(count_activity_events "$repo")
+        case "$activity_event_count" in
+            '' | *[!0-9]*) activity_event_count=0 ;;
+        esac
+        if [ "$activity_event_count" -eq 0 ]; then
+            github_scan_repos="${github_scan_repos} ${repo}"
+        else
+            activity_repos="${activity_repos} ${repo}"
+        fi
+    done
+fi
+if [ -n "$activity_repos" ]; then
+    echo -e "${YELLOW}  Using the agent activity database for:${activity_repos}. Pass --github-scan to use only GitHub search.${NC}"
+fi
+
+# Print "repository<TAB>PR selector" for each `gh pr <action>` command of the agents in the report range,
+# for the repositories with database events. The selector is a PR number, URL or branch, as `gh pr view` takes it.
+# `gh pr create` prints the PR URL. When the agent cut that output, use the --head branch or the branch of the event.
+list_activity_prs() {
+    local action="$1"
+    [ -n "$activity_repos" ] || return 0
+    query_activity_db "
+        SELECT raw FROM events
+        WHERE ts BETWEEN '${START_OF_RANGE}' AND '${END_OF_RANGE}'
+          AND json_extract(raw, '\$.input.command') LIKE '%gh pr ${action}%'" \
+    | jq -r --arg action "$action" --arg repos "$activity_repos" '
+        def unquote: gsub("^[\"\\x27]|[\"\\x27]$"; "");
+        def flag($short; $long):
+            [.input.command | scan("(?:^|\\s)(?:-" + $short + "|--" + $long + ")(?:=|\\s+)([^\\s;&|)]+)") | .[0] | unquote] | last;
+        ($repos | ascii_downcase | split(" ") | map(select(. != ""))) as $allowed
+        | [(.output.stdout // .output.text // "") | scan("https://github\\.com/([^/\\s]+/[^/\\s]+)/pull/([0-9]+)")] as $urls
+        | (.input.command | [scan("gh\\s+pr\\s+" + $action + "\\s+([^-\\s;&|)][^\\s;&|)]*)") | .[0] | unquote] | first) as $positional
+        | (flag("R"; "repo") // .repo.remote) as $repo
+        | (if $action == "create" and ($urls | length) > 0 then $urls[] | [.[0], .[1]]
+           elif $action == "create" then [$repo, (flag("H"; "head") // .repo.branch)]
+           else [($positional // "" | capture("github\\.com/(?<r>[^/\\s]+/[^/\\s]+)/pull/").r // $repo), ($positional // .repo.branch)]
+           end)
+        | select(.[0] != null and .[1] != null and .[1] != "" and .[1] != "HEAD" and (.[1] | startswith("-") | not))
+        | select((.[0] | ascii_downcase) as $r | $allowed | index($r))
+        | @tsv' 2>/dev/null | sort -u
+}
+
 # 1. Fetch PRs created during the report range, regardless of current state.
 # GitHub search treats multiple repo qualifiers as an intersection, so search
 # each configured repository separately before combining the results.
@@ -375,17 +471,67 @@ if [ "$REPORT_START_DATE" != "$REPORT_END_DATE" ]; then
     CREATED_QUALIFIER="${REPORT_START_DATE}..${REPORT_END_DATE}"
 fi
 : > "$TEMP_DIR/authored.ndjson"
-for repo in $GITHUB_REPOS; do
-    if ! gh search prs --repo "$repo" --author @me --created "$CREATED_QUALIFIER" \
+authored_job=0
+for repo in $github_scan_repos; do
+    authored_job=$((authored_job + 1))
+    printf '%s\n' "$repo" > "$TEMP_DIR/authored-search-${authored_job}.repo"
+    start_background_job "$TEMP_DIR/authored-search-${authored_job}.json" \
+        gh search prs --repo "$repo" --author @me --created "$CREATED_QUALIFIER" \
         --json number,title,url,repository,author,createdAt \
-        --limit 100 \
-        > "$TEMP_DIR/authored-repo.json"; then
-        echo -e "${YELLOW}    ⚠️  Unable to search PRs in ${repo}; continuing.${NC}" >&2
+        --limit 100
+done
+created_pr_view_job=0
+while IFS=$'\t' read -r repo pr_selector; do
+    [ -n "$pr_selector" ] || continue
+    created_pr_view_job=$((created_pr_view_job + 1))
+    printf '%s\n' "$repo" > "$TEMP_DIR/created-pr-${created_pr_view_job}.repo"
+    start_background_job "$TEMP_DIR/created-pr-${created_pr_view_job}.json" \
+        gh pr view "$pr_selector" -R "$repo" --json number,title,url,headRefName,author,createdAt
+done <<< "$(list_activity_prs create)"
+wait
+
+for authored_search_file in "$TEMP_DIR"/authored-search-*.json; do
+    [ -f "$authored_search_file" ] || continue
+    if [ -f "${authored_search_file}.failed" ]; then
+        echo -e "${YELLOW}    ⚠️  Unable to search PRs in $(cat "${authored_search_file%.json}.repo"); continuing.${NC}" >&2
         continue
     fi
-    jq -c '.[]' "$TEMP_DIR/authored-repo.json" >> "$TEMP_DIR/authored.ndjson"
+    jq -c '.[]' "$authored_search_file" >> "$TEMP_DIR/authored.ndjson"
+done
+for created_pr_file in "$TEMP_DIR"/created-pr-*.json; do
+    [ -f "$created_pr_file" ] && [ ! -f "${created_pr_file}.failed" ] || continue
+    jq -c --arg repo "$(cat "${created_pr_file%.json}.repo")" --arg user "$CURRENT_USER" \
+        --arg start "$START_OF_RANGE" --arg end "$END_OF_RANGE" '
+        select((.author.login // "") == $user and .createdAt >= $start and .createdAt <= $end)
+        | . + {repository: {nameWithOwner: (.url | capture("github\\.com/(?<r>[^/]+/[^/]+)/pull/").r // $repo)}}' \
+        "$created_pr_file" >> "$TEMP_DIR/authored.ndjson" 2>/dev/null || true
 done
 jq -s 'unique_by(.url)' "$TEMP_DIR/authored.ndjson" > "$TEMP_DIR/authored.json"
+
+# GitHub search does not return the branch of a PR, so load the missing branches in parallel.
+: > "$TEMP_DIR/authored-heads.ndjson"
+head_job=0
+while IFS=$'\t' read -r repo pr_number; do
+    [ -n "$pr_number" ] || continue
+    head_job=$((head_job + 1))
+    printf '%s\t%s\n' "$repo" "$pr_number" > "$TEMP_DIR/authored-head-${head_job}.key"
+    start_background_job "$TEMP_DIR/authored-head-${head_job}.txt" \
+        gh pr view "$pr_number" -R "$repo" --json headRefName -q '.headRefName'
+done <<< "$(jq -r '.[] | select((.headRefName // "") == "") | [.repository.nameWithOwner, .number] | @tsv' "$TEMP_DIR/authored.json")"
+wait
+for head_key_file in "$TEMP_DIR"/authored-head-*.key; do
+    [ -f "$head_key_file" ] || continue
+    head_file="${head_key_file%.key}.txt"
+    [ -f "$head_file" ] && [ ! -f "${head_file}.failed" ] || continue
+    IFS=$'\t' read -r repo pr_number < "$head_key_file"
+    jq -cn --arg repo "$repo" --argjson number "$pr_number" --arg head "$(head -n 1 "$head_file")" \
+        '{repo: $repo, number: $number, head: $head}' >> "$TEMP_DIR/authored-heads.ndjson"
+done
+jq --slurpfile heads "$TEMP_DIR/authored-heads.ndjson" '
+    map(. as $pr
+        | ($heads | map(select(.repo == $pr.repository.nameWithOwner and .number == $pr.number)) | first) as $found
+        | if $found != null and $found.head != "" then . + {headRefName: $found.head} else . end)' \
+    "$TEMP_DIR/authored.json" > "$TEMP_DIR/temp.json" && mv "$TEMP_DIR/temp.json" "$TEMP_DIR/authored.json"
 
 # 2. Fetch PRs where you submitted a formal review on the specific date
 echo -e "${YELLOW}  - Searching for PRs you reviewed...${NC}"
@@ -407,15 +553,20 @@ gh_with_retry "searching reviewed PRs" search prs ${REPO_FILTER} reviewed-by:@me
 # Filter to only PRs where we actually submitted a review on the specific date
 echo "[]" > "$TEMP_DIR/reviewed.json"
 
-jq -c '.[]' "$TEMP_DIR/reviewed_all.json" | while read -r pr_json; do
+review_job=0
+while IFS= read -r pr_json; do
+    [ -n "$pr_json" ] || continue
+    review_job=$((review_job + 1))
+    printf '%s\n' "$pr_json" > "$TEMP_DIR/review-check-${review_job}.pr"
     pr_number=$(echo "$pr_json" | jq -r '.number')
     repo=$(echo "$pr_json" | jq -r '.repository.nameWithOwner')
-    
+
     # Check if we reviewed this PR on the specific date
-    review_data=$(gh api graphql -f query="
+    start_background_job "$TEMP_DIR/review-check-${review_job}.json" gh api graphql -f query="
     {
       repository(owner: \"$(echo "$repo" | cut -d'/' -f1)\", name: \"$(echo "$repo" | cut -d'/' -f2)\") {
         pullRequest(number: ${pr_number}) {
+          headRefName
           reviews(first: 100) {
             nodes {
               author {
@@ -427,28 +578,28 @@ jq -c '.[]' "$TEMP_DIR/reviewed_all.json" | while read -r pr_json; do
           }
         }
       }
-    }" 2>/dev/null)
-    
-    if [ $? -eq 0 ]; then
-        has_review=$(echo "$review_data" | jq --arg user "$CURRENT_USER" --arg start_ts "$START_OF_RANGE" --arg end_ts "$END_OF_RANGE" '
-          .data.repository.pullRequest.reviews.nodes // [] |
-          map(select(
-            (.author.login // "") == $user and
-            ((.submittedAt // .createdAt // "") as $ts | ($ts != "" and $ts >= $start_ts and $ts <= $end_ts))
-          )) |
-          length > 0
-        ')
-        
-        if [ "$has_review" = "true" ]; then
-            # Fetch headRefName for this PR
-            headRefName=$(gh pr view "$pr_number" -R "$repo" --json headRefName -q '.headRefName' 2>/dev/null || echo "")
-            
-            # Add headRefName to the PR JSON
-            pr_with_branch=$(echo "$pr_json" | jq --arg branch "$headRefName" '. + {headRefName: $branch}')
-            
-            # Add this PR to our reviewed list
-            jq --argjson pr "$pr_with_branch" '. += [$pr]' "$TEMP_DIR/reviewed.json" > "$TEMP_DIR/temp.json" && mv "$TEMP_DIR/temp.json" "$TEMP_DIR/reviewed.json"
-        fi
+    }"
+done <<< "$(jq -c '.[]' "$TEMP_DIR/reviewed_all.json")"
+wait
+
+review_index=0
+while [ "$review_index" -lt "$review_job" ]; do
+    review_index=$((review_index + 1))
+    review_pr_file="$TEMP_DIR/review-check-${review_index}.pr"
+    review_data_file="$TEMP_DIR/review-check-${review_index}.json"
+    [ -f "$review_data_file" ] && [ ! -f "${review_data_file}.failed" ] || continue
+
+    reviewed_pr=$(jq -c --slurpfile pr "$review_pr_file" --arg user "$CURRENT_USER" --arg start_ts "$START_OF_RANGE" --arg end_ts "$END_OF_RANGE" '
+      .data.repository.pullRequest as $details |
+      select(($details.reviews.nodes // []) | any(
+        (.author.login // "") == $user and
+        ((.submittedAt // .createdAt // "") as $ts | ($ts != "" and $ts >= $start_ts and $ts <= $end_ts))
+      )) |
+      $pr[0] + {headRefName: ($details.headRefName // "")}
+    ' "$review_data_file" 2>/dev/null || true)
+
+    if [ -n "$reviewed_pr" ]; then
+        jq --argjson pr "$reviewed_pr" '. += [$pr]' "$TEMP_DIR/reviewed.json" > "$TEMP_DIR/temp.json" && mv "$TEMP_DIR/temp.json" "$TEMP_DIR/reviewed.json"
     fi
 done
 
@@ -496,12 +647,16 @@ echo "" > "$TEMP_DIR/commented_only.json"
 echo "[]" > "$TEMP_DIR/commented_only.json"
 
 # Process each PR to check if we actually commented on the specified date
-jq -c '.[]' "$TEMP_DIR/potential_commented.json" | while read -r pr_json; do
+comment_job=0
+while IFS= read -r pr_json; do
+    [ -n "$pr_json" ] || continue
+    comment_job=$((comment_job + 1))
+    printf '%s\n' "$pr_json" > "$TEMP_DIR/comment-check-${comment_job}.pr"
     pr_number=$(echo "$pr_json" | jq -r '.number')
     repo=$(echo "$pr_json" | jq -r '.repository.nameWithOwner')
-    
+
     # Fetch timeline items (comments and reviews) for this PR
-    timeline_data=$(gh api graphql -f query="
+    start_background_job "$TEMP_DIR/comment-check-${comment_job}.json" gh api graphql -f query="
     {
       repository(owner: \"$(echo "$repo" | cut -d'/' -f1)\", name: \"$(echo "$repo" | cut -d'/' -f2)\") {
         pullRequest(number: ${pr_number}) {
@@ -525,30 +680,30 @@ jq -c '.[]' "$TEMP_DIR/potential_commented.json" | while read -r pr_json; do
           }
         }
       }
-    }" 2>/dev/null)
-    
-    if [ $? -eq 0 ]; then
-        # Check if current user commented on the specific date
-        has_activity=$(echo "$timeline_data" | jq --arg user "$CURRENT_USER" --arg start_ts "$START_OF_RANGE" --arg end_ts "$END_OF_RANGE" '
-          .data.repository.pullRequest.timelineItems.nodes // [] |
-          map(select(
-            (.author.login // "") == $user and
-            ((.submittedAt // .createdAt // "") as $ts | ($ts != "" and $ts >= $start_ts and $ts <= $end_ts))
-          )) |
-          length > 0
-        ')
-        
-        if [ "$has_activity" = "true" ]; then
-            # Add to commented PRs if we haven't already reviewed it
-            reviewed=$(jq --arg num "$pr_number" --arg repo "$repo" '
-              any(.number == ($num | tonumber) and .repository.nameWithOwner == $repo)
-            ' "$TEMP_DIR/reviewed.json")
-            
-            if [ "$reviewed" = "false" ]; then
-                # Add this PR to our commented list
-                jq --argjson pr "$pr_json" '. += [$pr]' "$TEMP_DIR/commented_only.json" > "$TEMP_DIR/temp.json" && mv "$TEMP_DIR/temp.json" "$TEMP_DIR/commented_only.json"
-            fi
-        fi
+    }"
+done <<< "$(jq -c '.[]' "$TEMP_DIR/potential_commented.json")"
+wait
+
+comment_index=0
+while [ "$comment_index" -lt "$comment_job" ]; do
+    comment_index=$((comment_index + 1))
+    comment_pr_file="$TEMP_DIR/comment-check-${comment_index}.pr"
+    timeline_data_file="$TEMP_DIR/comment-check-${comment_index}.json"
+    [ -f "$timeline_data_file" ] && [ ! -f "${timeline_data_file}.failed" ] || continue
+
+    # Keep the PR if the current user commented on the specific date and did not review it
+    commented_pr=$(jq -c --slurpfile pr "$comment_pr_file" --slurpfile reviewed "$TEMP_DIR/reviewed.json" \
+        --arg user "$CURRENT_USER" --arg start_ts "$START_OF_RANGE" --arg end_ts "$END_OF_RANGE" '
+      select((.data.repository.pullRequest.timelineItems.nodes // []) | any(
+        (.author.login // "") == $user and
+        ((.submittedAt // .createdAt // "") as $ts | ($ts != "" and $ts >= $start_ts and $ts <= $end_ts))
+      )) |
+      $pr[0] |
+      select(. as $candidate | $reviewed[0] | any(.number == $candidate.number and .repository.nameWithOwner == $candidate.repository.nameWithOwner) | not)
+    ' "$timeline_data_file" 2>/dev/null || true)
+
+    if [ -n "$commented_pr" ]; then
+        jq --argjson pr "$commented_pr" '. += [$pr]' "$TEMP_DIR/commented_only.json" > "$TEMP_DIR/temp.json" && mv "$TEMP_DIR/temp.json" "$TEMP_DIR/commented_only.json"
     fi
 done
 
@@ -641,43 +796,12 @@ queue_branch_commit_fetch() {
     branch_fetch_count=$((branch_fetch_count + 1))
     branch_payload_file="$TEMP_DIR/branch_commits_${branch_fetch_count}.json"
     printf '%s\t%s\t%s\n' "$branch_payload_file" "$repo" "$branch_name" >> "$TEMP_DIR/branch_fetches.tsv"
-    (
-        gh api graphql \
-            -f query="$COMMITS_BY_BRANCH_QUERY" \
-            -F owner="$(echo "$repo" | cut -d'/' -f1)" \
-            -F name="$(echo "$repo" | cut -d'/' -f2)" \
-            -F branch="refs/heads/${branch_name}" \
-            -F since="$START_OF_RANGE" > "$branch_payload_file" 2>/dev/null \
-            || touch "${branch_payload_file}.failed"
-    ) &
-    # ponytail: waits for each batch of 8, a job pool would keep 8 running if speed matters more
-    if [ $((branch_fetch_count % 8)) -eq 0 ]; then
-        wait
-    fi
-}
-
-# The agent activity hook (agent-activity/) records the branches where the agents ran git.
-# For each repository with events in the report range, check only those branches.
-# Scan all branches on GitHub for the other repositories (no agent work there,
-# another machine, hook not installed).
-AGENT_ACTIVITY_DB="${AGENT_ACTIVITY_DB:-$HOME/.local/share/agent-activity/activity.db}"
-
-query_activity_db() {
-    sqlite3 -readonly -cmd ".timeout 5000" "$AGENT_ACTIVITY_DB" "$1" 2>/dev/null || true
-}
-
-# One row for each repository and branch of an event: the directory of its last
-# step, plus the branches that the command touched.
-ACTIVITY_BRANCH_ROWS="
-    SELECT repo, branch, ts FROM events
-    UNION ALL
-    SELECT json_extract(touched.value, '\$.remote'), json_extract(touched.value, '\$.branch'), events.ts
-    FROM events, json_each(events.raw, '\$.touched') AS touched"
-
-count_activity_events() {
-    query_activity_db "
-        SELECT count(*) FROM (${ACTIVITY_BRANCH_ROWS})
-        WHERE lower(repo) = lower('$1') AND ts BETWEEN '${START_OF_RANGE}' AND '${END_OF_RANGE}'"
+    start_background_job "$branch_payload_file" gh api graphql \
+        -f query="$COMMITS_BY_BRANCH_QUERY" \
+        -F owner="$(echo "$repo" | cut -d'/' -f1)" \
+        -F name="$(echo "$repo" | cut -d'/' -f2)" \
+        -F branch="refs/heads/${branch_name}" \
+        -F since="$START_OF_RANGE"
 }
 
 # Widen the window by one day on each side, because the report range is in UTC and the work is in local time.
@@ -690,28 +814,11 @@ list_activity_branches() {
         ORDER BY branch"
 }
 
-github_scan_repos="$GITHUB_REPOS"
-activity_repos=""
-if [ "$FORCE_GITHUB_SCAN" = false ] && command -v sqlite3 >/dev/null 2>&1 && [ -f "$AGENT_ACTIVITY_DB" ]; then
-    github_scan_repos=""
-    for repo in $GITHUB_REPOS; do
-        activity_event_count=$(count_activity_events "$repo")
-        case "$activity_event_count" in
-            '' | *[!0-9]*) activity_event_count=0 ;;
-        esac
-        if [ "$activity_event_count" -eq 0 ]; then
-            github_scan_repos="${github_scan_repos} ${repo}"
-            continue
-        fi
-        activity_repos="${activity_repos} ${repo}"
-        while IFS= read -r branch_name; do
-            [ -n "$branch_name" ] && queue_branch_commit_fetch "$repo" "$branch_name"
-        done <<< "$(list_activity_branches "$repo")"
-    done
-fi
-if [ -n "$activity_repos" ]; then
-    echo -e "${YELLOW}    Using branches from the agent activity database for:${activity_repos}. Pass --github-scan to scan all branches.${NC}"
-fi
+for repo in $activity_repos; do
+    while IFS= read -r branch_name; do
+        [ -n "$branch_name" ] && queue_branch_commit_fetch "$repo" "$branch_name"
+    done <<< "$(list_activity_branches "$repo")"
+done
 
 for repo in $github_scan_repos; do
     owner="$(echo "$repo" | cut -d'/' -f1)"
@@ -828,9 +935,16 @@ if [ "$REPORT_START_DATE" != "$REPORT_END_DATE" ]; then
     MERGED_QUALIFIER="${REPORT_START_DATE}..${REPORT_END_DATE}"
 fi
 
-if ! merged_search_payload=$(gh api graphql -f query="
+MERGED_SEARCH_REPO_FILTER=""
+for repo in $github_scan_repos; do
+    MERGED_SEARCH_REPO_FILTER="${MERGED_SEARCH_REPO_FILTER} repo:${repo}"
+done
+
+if [ -z "$MERGED_SEARCH_REPO_FILTER" ]; then
+    :
+elif ! merged_search_payload=$(gh api graphql -f query="
 {
-  search(first: 100, type: ISSUE, query: \"is:pr is:merged merged:${MERGED_QUALIFIER} ${GRAPHQL_REPO_FILTER}\") {
+  search(first: 100, type: ISSUE, query: \"is:pr is:merged merged:${MERGED_QUALIFIER}${MERGED_SEARCH_REPO_FILTER}\") {
     nodes {
       ... on PullRequest {
         number
@@ -867,18 +981,39 @@ else
     ' > "$TEMP_DIR/merged_authored.json"
 fi
 
-jq -c '.[]' "$TEMP_DIR/merged_authored.json" | while IFS= read -r merged_pr_json; do
-    [ -z "$merged_pr_json" ] && continue
+# Load the commits of each merged PR in parallel. A PR from the activity database
+# is kept only when you merged it in the report range, because the agent command can have failed.
+merged_job=0
+queue_merged_pr_view() {
+    merged_job=$((merged_job + 1))
+    printf '%s\t%s\t%s\n' "$1" "$2" "$3" > "$TEMP_DIR/merged-pr-${merged_job}.key"
+    start_background_job "$TEMP_DIR/merged-pr-${merged_job}.json" \
+        gh pr view "$2" -R "$1" --json number,title,url,headRefName,commits,mergedAt,mergedBy
+}
+while IFS=$'\t' read -r repo pr_number; do
+    [ -n "$pr_number" ] && [ "$pr_number" != "null" ] && [ -n "$repo" ] && [ "$repo" != "null" ] || continue
+    queue_merged_pr_view "$repo" "$pr_number" false
+done <<< "$(jq -r '.[] | [.repository.nameWithOwner, .number] | @tsv' "$TEMP_DIR/merged_authored.json")"
+while IFS=$'\t' read -r repo pr_selector; do
+    [ -n "$pr_selector" ] || continue
+    queue_merged_pr_view "$repo" "$pr_selector" true
+done <<< "$(list_activity_prs merge)"
+wait
 
-    pr_number=$(echo "$merged_pr_json" | jq -r '.number')
-    repo=$(echo "$merged_pr_json" | jq -r '.repository.nameWithOwner')
+for merged_key_file in "$TEMP_DIR"/merged-pr-*.key; do
+    [ -f "$merged_key_file" ] || continue
+    IFS=$'\t' read -r repo pr_number should_check_merge < "$merged_key_file"
+    merged_pr_file="${merged_key_file%.key}.json"
 
-    if [ -z "$pr_number" ] || [ "$pr_number" = "null" ] || [ -z "$repo" ] || [ "$repo" = "null" ]; then
+    if [ ! -f "$merged_pr_file" ] || [ -f "${merged_pr_file}.failed" ]; then
+        echo -e "${YELLOW}    ⚠️  Failed to load merged PR commits for ${repo}#${pr_number}.${NC}" >&2
         continue
     fi
+    pr_payload=$(cat "$merged_pr_file")
 
-    if ! pr_payload=$(gh pr view "$pr_number" -R "$repo" --json number,title,url,headRefName,commits 2>/dev/null); then
-        echo -e "${YELLOW}    ⚠️  Failed to load merged PR commits for ${repo}#${pr_number}.${NC}" >&2
+    if [ "$should_check_merge" = true ] && ! echo "$pr_payload" | jq -e --arg user "$CURRENT_USER" \
+        --arg start "$START_OF_RANGE" --arg end "$END_OF_RANGE" '
+        (.mergedBy.login // "") == $user and (.mergedAt // "") >= $start and (.mergedAt // "") <= $end' >/dev/null 2>&1; then
         continue
     fi
 
