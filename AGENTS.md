@@ -39,6 +39,7 @@ The script underwent significant refactoring to add:
 
 - Daily commits are grouped by branch when branch context exists
 - Commit ticket extraction prefers commit text before PR title or branch name
+- The commit grouping reads all commits with one `jq` call. Do not start `jq`, `grep` or `cut` for each commit or each group in that loop. With about 100 commits of a merged PR, that took about 12 s. The `ticket` function in that `jq` call uses the regex of `extract_linear_ticket`, so change the two together
 - Historical authored commits from merged PRs are used as a fallback source for resolved subtasks
 - Commit summaries can still be shown when they introduce additional Linear ticket context
 - Commit discovery must list all branches. The GitHub `refs` order `TAG_COMMIT_DATE` does not sort branches by commit date, so you cannot stop at the first old branch

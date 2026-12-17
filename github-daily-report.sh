@@ -124,47 +124,6 @@ extract_linear_ticket() {
     echo "$text" | grep -oE 'CHE(V4)?-[0-9]+' | head -1 || true
 }
 
-# Append ticket to a comma-separated list if not already present
-append_ticket_unique() {
-    local existing="$1"
-    local ticket="$2"
-
-    if [ -z "$ticket" ] || [ "$ticket" = "null" ]; then
-        echo "$existing"
-        return
-    fi
-
-    case ",$existing," in
-        *",$ticket,"*)
-            echo "$existing"
-            ;;
-        *)
-            if [ -z "$existing" ]; then
-                echo "$ticket"
-            else
-                echo "${existing},${ticket}"
-            fi
-            ;;
-    esac
-}
-
-# Merge two comma-separated ticket lists while preserving order
-merge_ticket_lists() {
-    local existing="$1"
-    local incoming="$2"
-    local merged="$existing"
-    local ticket
-    local old_ifs="$IFS"
-
-    IFS=','
-    for ticket in $incoming; do
-        merged=$(append_ticket_unique "$merged" "$ticket")
-    done
-    IFS="$old_ifs"
-
-    echo "$merged"
-}
-
 get_repo_slug() {
     local repo="$1"
 
@@ -186,30 +145,6 @@ build_branch_context_key() {
     fi
 
     echo "${repo}__CTX__${branch}"
-}
-
-# Build a unique ticket list from commit context (branch, PR title, commit title, full message)
-build_commit_ticket_list() {
-    local branch="$1"
-    local pr_title="$2"
-    local commit_title="$3"
-    local message="$4"
-    local tickets=""
-    local ticket=""
-
-    ticket=$(extract_linear_ticket "$branch")
-    tickets=$(append_ticket_unique "$tickets" "$ticket")
-
-    ticket=$(extract_linear_ticket "$pr_title")
-    tickets=$(append_ticket_unique "$tickets" "$ticket")
-
-    ticket=$(extract_linear_ticket "$commit_title")
-    tickets=$(append_ticket_unique "$tickets" "$ticket")
-
-    ticket=$(extract_linear_ticket "$message")
-    tickets=$(append_ticket_unique "$tickets" "$ticket")
-
-    echo "$tickets"
 }
 
 # Choose the best ticket candidate for a commit output line
@@ -1141,34 +1076,51 @@ if [ "$commit_display_count" -gt 0 ]; then
     displayed_branches=0
     COMMITS_SECTION=""
     
-    # First, group commits by branch
-    # Using bash 3.x compatible approach (no associative arrays)
-    # Format: branch_name|total_count|daily_count|merged_count|linear_tickets_csv|pr_number|pr_url
-    BRANCH_GROUPS=""
-    
-    # Process commits to group by branch
-    commit_lines=$(jq -c '.[]' "$TEMP_DIR/commits.json")
-    while IFS= read -r commit_json; do
-        [ -z "$commit_json" ] && continue
-        
-        # Reset PR variables for each commit
-        pr_number=""
-        pr_url=""
-        
-        # Extract branch from commit data first, then check PR info
-        message=$(echo "$commit_json" | jq -r '.message // ""')
-        commit_title=$(echo "$message" | head -1)
-        branch=$(echo "$commit_json" | jq -r '.branchName // ""')
-        repo=$(echo "$commit_json" | jq -r '.repository // ""')
-        pr_data=$(echo "$commit_json" | jq -r '.associatedPullRequests.nodes[0] // empty')
-        pr_title=""
-        branch_ticket=""
-        pr_title_ticket=""
-        commit_title_ticket=""
-        message_ticket=""
-        extra_commit_ticket=""
+    # Group commits by branch in parallel indexed arrays (bash 3.x has no associative arrays)
+    GROUP_CONTEXTS=()
+    GROUP_REPOS=()
+    GROUP_BRANCHES=()
+    GROUP_DAILY_COUNTS=()
+    GROUP_MERGED_COUNTS=()
+    GROUP_TICKETS=()
+    GROUP_PR_NUMBERS=()
+    GROUP_PR_URLS=()
+    group_count=0
+
+    # One jq call reads every commit. Each line holds the fields that the grouping needs,
+    # separated by the unit separator (a tab is IFS whitespace, so read would drop empty fields).
+    # The ticket regex is the one of extract_linear_ticket.
+    # ticket_list: tickets of branch, PR title, commit title, then message, without duplicates.
+    # extra_commit_ticket: a commit title or message ticket that the branch and the PR title do not have.
+    # The commit JSON is only needed for commits without a branch.
+    commit_rows=$(jq -r '
+      def ticket: (match("CHE(V4)?-[0-9]+") | .string) // "";
+      .[] |
+      (.message // "") as $message |
+      (($message | split("\n"))[0] // "") as $commit_title |
+      (.associatedPullRequests.nodes[0] // null) as $pr |
+      (if $pr then ($pr.headRefName // "") else "" end) as $pr_branch |
+      (if $pr_branch != "" and $pr_branch != "null" then $pr_branch else (.branchName // "") end) as $branch |
+      ($branch | ticket) as $branch_ticket |
+      (if $pr then ($pr.title // "" | tostring) else "" end | ticket) as $pr_title_ticket |
+      ($commit_title | ticket) as $commit_title_ticket |
+      ($message | ticket) as $message_ticket |
+      [
+        (.source // "daily_commit"),
+        (.repository // ""),
+        $branch,
+        (if $pr then ($pr.number | tostring) else "" end),
+        (if $pr then ($pr.url | tostring) else "" end),
+        (reduce ($branch_ticket, $pr_title_ticket, $commit_title_ticket, $message_ticket) as $t
+          ([]; if $t == "" or any(.[]; . == $t) then . else . + [$t] end) | join(",")),
+        (if $commit_title_ticket != "" and $commit_title_ticket != $branch_ticket and $commit_title_ticket != $pr_title_ticket then $commit_title_ticket
+         elif $message_ticket != "" and $message_ticket != $branch_ticket and $message_ticket != $pr_title_ticket then $message_ticket
+         else "" end),
+        (if $branch == "" or $branch == "null" then tojson else "" end)
+      ] | join("\u001f")
+    ' "$TEMP_DIR/commits.json")
+    while IFS=$'\x1f' read -r commit_source repo branch pr_number pr_url ticket_list extra_commit_ticket commit_json; do
         is_seen_context=0
-        commit_source=$(echo "$commit_json" | jq -r '.source // "daily_commit"')
         daily_increment=1
         merged_increment=0
         if [ "$commit_source" = "merged_pr_commit" ]; then
@@ -1176,29 +1128,7 @@ if [ "$commit_display_count" -gt 0 ]; then
             merged_increment=1
         fi
 
-        if [ -n "$pr_data" ] && [ "$pr_data" != "null" ]; then
-            pr_number=$(echo "$pr_data" | jq -r '.number')
-            pr_url=$(echo "$pr_data" | jq -r '.url')
-            pr_title=$(echo "$pr_data" | jq -r '.title // ""')
-            # Use PR branch if available, otherwise use commit branch
-            pr_branch=$(echo "$pr_data" | jq -r '.headRefName // ""')
-            if [ -n "$pr_branch" ] && [ "$pr_branch" != "null" ]; then
-                branch="$pr_branch"
-            fi
-        fi
-
         branch_context=$(build_branch_context_key "$repo" "$branch")
-
-        branch_ticket=$(extract_linear_ticket "$branch")
-        pr_title_ticket=$(extract_linear_ticket "$pr_title")
-        commit_title_ticket=$(extract_linear_ticket "$commit_title")
-        message_ticket=$(extract_linear_ticket "$message")
-
-        if [ -n "$commit_title_ticket" ] && [ "$commit_title_ticket" != "$branch_ticket" ] && [ "$commit_title_ticket" != "$pr_title_ticket" ]; then
-            extra_commit_ticket="$commit_title_ticket"
-        elif [ -n "$message_ticket" ] && [ "$message_ticket" != "$branch_ticket" ] && [ "$message_ticket" != "$pr_title_ticket" ]; then
-            extra_commit_ticket="$message_ticket"
-        fi
 
         if [ -n "$pr_number" ] && [ -n "$pr_url" ]; then
             if is_pr_seen "$pr_number" || is_url_seen "$pr_url"; then
@@ -1217,67 +1147,67 @@ if [ "$commit_display_count" -gt 0 ]; then
 
         # If we have a branch (from commit or PR), track it
         if [ -n "$branch" ] && [ "$branch" != "null" ]; then
-            ticket_list=$(build_commit_ticket_list "$branch" "$pr_title" "$commit_title" "$message")
-            
-            # Check if this branch is already in our groups
-            found_branch=0
-            NEW_GROUPS=""
-            while IFS='#' read -r group_entry; do
-                [ -z "$group_entry" ] && continue
-                branch_context_name=$(echo "$group_entry" | cut -d'|' -f1)
-                repo_name=$(echo "$group_entry" | cut -d'|' -f2)
-                branch_name=$(echo "$group_entry" | cut -d'|' -f3)
-                count=$(echo "$group_entry" | cut -d'|' -f4)
-                daily_count=$(echo "$group_entry" | cut -d'|' -f5)
-                merged_count=$(echo "$group_entry" | cut -d'|' -f6)
-                existing_tickets=$(echo "$group_entry" | cut -d'|' -f7)
-                existing_pr=$(echo "$group_entry" | cut -d'|' -f8)
-                existing_url=$(echo "$group_entry" | cut -d'|' -f9)
-                
-                if [ "$branch_context_name" = "$branch_context" ]; then
-                    count=$((count + 1))
-                    daily_count=$((daily_count + daily_increment))
-                    merged_count=$((merged_count + merged_increment))
-                    found_branch=1
-                    # Keep first PR info if we don't have one
-                    if [ -z "$existing_pr" ] || [ "$existing_pr" = "null" ] || [ "$existing_pr" = "" ]; then
-                        existing_pr="$pr_number"
-                        existing_url="$pr_url"
-                    fi
-                    # Merge tickets discovered from branch/PR/commit context
-                    existing_tickets=$(merge_ticket_lists "$existing_tickets" "$ticket_list")
+            group_index=0
+            while [ "$group_index" -lt "$group_count" ] && [ "${GROUP_CONTEXTS[$group_index]}" != "$branch_context" ]; do
+                group_index=$((group_index + 1))
+            done
+
+            if [ "$group_index" -eq "$group_count" ]; then
+                GROUP_CONTEXTS[$group_index]="$branch_context"
+                GROUP_REPOS[$group_index]="$repo"
+                GROUP_BRANCHES[$group_index]="$branch"
+                GROUP_DAILY_COUNTS[$group_index]="$daily_increment"
+                GROUP_MERGED_COUNTS[$group_index]="$merged_increment"
+                GROUP_TICKETS[$group_index]="$ticket_list"
+                GROUP_PR_NUMBERS[$group_index]="$pr_number"
+                GROUP_PR_URLS[$group_index]="$pr_url"
+                group_count=$((group_count + 1))
+            else
+                GROUP_DAILY_COUNTS[$group_index]=$((GROUP_DAILY_COUNTS[group_index] + daily_increment))
+                GROUP_MERGED_COUNTS[$group_index]=$((GROUP_MERGED_COUNTS[group_index] + merged_increment))
+                # Keep first PR info if we don't have one
+                if [ -z "${GROUP_PR_NUMBERS[$group_index]}" ] || [ "${GROUP_PR_NUMBERS[$group_index]}" = "null" ]; then
+                    GROUP_PR_NUMBERS[$group_index]="$pr_number"
+                    GROUP_PR_URLS[$group_index]="$pr_url"
                 fi
-                NEW_GROUPS+="${branch_context_name}|${repo_name}|${branch_name}|${count}|${daily_count}|${merged_count}|${existing_tickets}|${existing_pr}|${existing_url}#"
-            done <<< "${BRANCH_GROUPS//\#/$'\n'}"
-            
-            if [ "$found_branch" -eq 0 ]; then
-                # Add new branch
-                NEW_GROUPS+="${branch_context}|${repo}|${branch}|1|${daily_increment}|${merged_increment}|${ticket_list}|${pr_number}|${pr_url}#"
+                # Merge tickets discovered from branch/PR/commit context
+                existing_tickets="${GROUP_TICKETS[$group_index]}"
+                old_ifs="$IFS"
+                IFS=','
+                for ticket in $ticket_list; do
+                    case ",$existing_tickets," in
+                        *",$ticket,"*) ;;
+                        *) existing_tickets="${existing_tickets:+$existing_tickets,}$ticket" ;;
+                    esac
+                done
+                IFS="$old_ifs"
+                GROUP_TICKETS[$group_index]="$existing_tickets"
             fi
-            BRANCH_GROUPS="$NEW_GROUPS"
         else
             # Commit without branch - process individually
             output=$(process_commit "$commit_json")
             COMMITS_SECTION+="• $output\n"
             displayed_branches=$((displayed_branches + 1))
         fi
-    done <<< "$commit_lines"
-    
+    done <<< "$commit_rows"
+
     # Now process grouped branches
-    while IFS='#' read -r group_entry; do
-        [ -z "$group_entry" ] && continue
-        
-        branch_context=$(echo "$group_entry" | cut -d'|' -f1)
-        repo=$(echo "$group_entry" | cut -d'|' -f2)
-        branch=$(echo "$group_entry" | cut -d'|' -f3)
-        count=$(echo "$group_entry" | cut -d'|' -f4)
-        daily_count=$(echo "$group_entry" | cut -d'|' -f5)
-        merged_count=$(echo "$group_entry" | cut -d'|' -f6)
-        ticket_list=$(echo "$group_entry" | cut -d'|' -f7)
-        ticket_id=$(echo "$ticket_list" | cut -d',' -f1)
-        additional_tickets=$(echo "$ticket_list" | cut -d',' -f2-)
-        pr_number=$(echo "$group_entry" | cut -d'|' -f8)
-        pr_url=$(echo "$group_entry" | cut -d'|' -f9)
+    group_index=0
+    while [ "$group_index" -lt "$group_count" ]; do
+        branch_context="${GROUP_CONTEXTS[$group_index]}"
+        repo="${GROUP_REPOS[$group_index]}"
+        branch="${GROUP_BRANCHES[$group_index]}"
+        daily_count="${GROUP_DAILY_COUNTS[$group_index]}"
+        merged_count="${GROUP_MERGED_COUNTS[$group_index]}"
+        ticket_list="${GROUP_TICKETS[$group_index]}"
+        ticket_id="${ticket_list%%,*}"
+        additional_tickets=""
+        if [[ "$ticket_list" == *,* ]]; then
+            additional_tickets="${ticket_list#*,}"
+        fi
+        pr_number="${GROUP_PR_NUMBERS[$group_index]}"
+        pr_url="${GROUP_PR_URLS[$group_index]}"
+        group_index=$((group_index + 1))
         repo_slug=$(get_repo_slug "$repo")
         repo_context=""
         if [ "$ACTIVE_REPO_COUNT" -gt 1 ] && [ -n "$repo_slug" ]; then
@@ -1334,7 +1264,7 @@ if [ "$commit_display_count" -gt 0 ]; then
         
         COMMITS_SECTION+="• ${base_msg}\n"
         displayed_branches=$((displayed_branches + 1))
-    done <<< "${BRANCH_GROUPS//\#/$'\n'}"
+    done
     
     # Only add section if we have commits to display
     if [ "$displayed_branches" -gt 0 ]; then
