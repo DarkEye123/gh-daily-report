@@ -1375,10 +1375,10 @@ fi
 
 # Tips
 echo -e "\n${PURPLE}Tips:${NC}"
-echo -e "  • This version includes PRs where you only left comments (not formal reviews)"
-echo -e "  • Tracks commits you made on the specified date, even without PRs"
-echo -e "  • Use --resolve-linear with LINEAR_API_KEY to fetch Linear task titles"
-echo -e "  • Run without arguments for previous working day: ${BLUE}./$(basename "$0")${NC}"
-echo -e "  • Specify a date: ${BLUE}./$(basename "$0") 2025-06-18${NC} or ${BLUE}./$(basename "$0") 18-06-2025${NC}"
-echo -e "  • Use shortcuts: ${BLUE}./$(basename "$0") today${NC} or ${BLUE}./$(basename "$0") yesterday${NC}"
-echo -e "  • Add as alias: ${BLUE}alias daily-report='$(pwd)/$(basename "$0")'${NC}"
+echo -e "  • No date gives the previous working day: ${BLUE}./$(basename "$0")${NC}"
+echo -e "  • Dates: ${BLUE}2025-06-18${NC}, ${BLUE}18-06-2025${NC}, ${BLUE}today${NC} or ${BLUE}yesterday${NC}. Friday to Sunday can expand to a range from Friday"
+echo -e "  • ${BLUE}--resolve-linear${NC} adds Linear issue titles (needs LINEAR_API_KEY)"
+echo -e "  • ${BLUE}--no-linear-links${NC} shows plain ticket IDs, ${BLUE}--linear-urls${NC} shows full Linear URLs"
+echo -e "  • ${BLUE}--repos=\"owner/a owner/b\"${NC} sets the repositories for one run, ${BLUE}--full${NC} uses GITHUB_REPOS_FULL"
+echo -e "  • ${BLUE}--github-scan${NC} ignores the activity database and scans all branches on GitHub"
+echo -e "  • See README.md for details"
