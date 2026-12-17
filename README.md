@@ -17,6 +17,7 @@ This repository contains a Bash script that builds a daily GitHub activity summa
   - [`LOOKBACK_DAYS`](#lookback_days)
   - [`LINEAR_API_KEY`](#linear_api_key)
   - [`AGENT_ACTIVITY_DB`](#agent_activity_db)
+  - [`GITHUB_USER_CACHE`](#github_user_cache)
 - [Output Structure](#output-structure)
 - [Slack and Geekbot Formatting](#slack-and-geekbot-formatting)
   - [Why not markdown lists](#why-not-markdown-lists)
@@ -34,11 +35,11 @@ This repository contains a Bash script that builds a daily GitHub activity summa
 
 ## What It Does
 
-- Collects PRs authored by the current authenticated GitHub user
+- Collects PRs authored by the current authenticated GitHub user. With the [agent activity hook](#agent-activity-hook) installed, it reads the PRs that your agents created
 - Collects PRs where the current user submitted a formal review
 - Collects PRs where the current user only commented
 - Collects commits authored by the current user within the report date range. With the [agent activity hook](#agent-activity-hook) installed, it checks only the branches where your agents worked
-- Falls back to merged PR commit history so resolved subtasks still appear after branch cleanup
+- Falls back to merged PR commit history so resolved subtasks still appear after branch cleanup. With the agent activity hook installed, it reads the PRs that your agents merged
 - Deduplicates activity across sections so the same PR is not repeated unnecessarily
 - Extracts `CHE-1234` style Linear ticket IDs from branch names, PR titles, commit headlines, and commit bodies
 - Outputs Linear ticket IDs as Markdown links by default (for example `[CHE-123](https://linear.app/example/issue/CHE-123)`), so Slack shows a clickable `CHE-123`. `--no-linear-links` outputs plain IDs. `--linear-urls` outputs full Linear URLs. `--resolve-linear` adds issue titles to the links
@@ -51,7 +52,7 @@ This repository contains a Bash script that builds a daily GitHub activity summa
 - `jq`
 - `curl` when using `--resolve-linear` with `LINEAR_API_KEY`
 - `pbcopy` for clipboard copy on macOS only
-- `sqlite3` 3.38 or later for the [agent activity hook](#agent-activity-hook) only. Without it, the report scans all branches on GitHub
+- `sqlite3` 3.38 or later for the [agent activity hook](#agent-activity-hook) only. Without it, the report uses GitHub search and scans all branches on GitHub
 
 The script expects `gh` to already be authenticated:
 
@@ -117,7 +118,7 @@ Add Linear issue titles to the ticket links:
 ./github-daily-report.sh --resolve-linear 2025-06-18
 ```
 
-Scan all branches on GitHub, also when the agent activity database has data for the day (see [Agent Activity Hook](#agent-activity-hook)):
+Use only GitHub (search and a scan of all branches), also when the agent activity database has data for the day (see [Agent Activity Hook](#agent-activity-hook)):
 
 ```bash
 ./github-daily-report.sh --github-scan 2025-06-18
@@ -205,6 +206,12 @@ export LINEAR_API_KEY="your-linear-api-key"
 
 The SQLite database of the agent activity hook. The hook writes it and the report reads it. Default: `~/.local/share/agent-activity/activity.db`. The hook does not read `.env`, so when you set a different file here, also set it for the hook (see [What the hook records](#what-the-hook-records)).
 
+### `GITHUB_USER_CACHE`
+
+The file where the report keeps your GitHub login and name. The first run loads them from GitHub and writes the file. Later runs read the file and do not call GitHub for them. Default: `~/.cache/gh-daily-report/github-user` (or `$XDG_CACHE_HOME/gh-daily-report/github-user`).
+
+When you change the GitHub account of `gh`, delete the file.
+
 ## Output Structure
 
 The report can contain up to three sections:
@@ -291,21 +298,27 @@ This fallback is what preserves resolved subtasks from merged work.
 
 ## Agent Activity Hook
 
-The `agent-activity/` folder has a hook for AI coding agents (Claude Code and Codex). It records your git, `gh`, GitHub API and Linear API activity while the agents work. The report uses this data to find the branches that it checks for your commits.
+The `agent-activity/` folder has a hook for AI coding agents (Claude Code and Codex). It records your git, `gh`, GitHub API and Linear API activity while the agents work. The report uses this data to find the PRs that you created and merged, and the branches that it checks for your commits.
 
 ### How the report uses the data
 
-The report decides for each repository. When the database has events of a repository in the report range, the report checks only the branches of that repository where the agents worked. It reads these branches from one day before the range to one day after it, because the range is in UTC. It still gets the commits from GitHub and filters them by author date. The report header names the repositories that used the database.
+The report decides for each repository. When the database has events of a repository in the report range, the report uses the database for that repository:
 
-The report scans all branches of a repository on GitHub when one of these is true:
+- Created PRs: the `gh pr create` commands in the report range. The report reads the PR URL from the command output. When the agent cut the output, it uses the `--head` branch, or the branch where the command ran
+- Merged PRs: the `gh pr merge` commands in the report range
+- Commits: the branches of that repository where the agents worked. The report reads these branches from one day before the range to one day after it, because the range is in UTC
+
+The report then loads each PR and the commits from GitHub. It keeps a PR only when you created or merged it in the report range, because the agent command can fail. It filters the commits by author date. The report header names the repositories that used the database.
+
+The report uses GitHub search and scans all branches of a repository when one of these is true:
 
 - The database does not exist, or `sqlite3` is not installed
 - The database has no events of that repository in the report range, for example for a day of work on another machine
 - You pass `--github-scan`
 
-In a repository with agent events, the report does not see commits on other branches, for example commits that you made by hand on a branch that no agent used. Pass `--github-scan` for such a day.
+In a repository with agent events, the report does not see the work that you did without an agent. Examples are a PR that you opened or merged on github.com, or commits that you made by hand on a branch that no agent used. Pass `--github-scan` for such a day.
 
-The other sections (created PRs, reviews, comments and merged PRs) always come from GitHub.
+Reviews and comments always come from GitHub search.
 
 ### What the hook records
 

@@ -42,12 +42,12 @@ The script underwent significant refactoring to add:
 - Historical authored commits from merged PRs are used as a fallback source for resolved subtasks
 - Commit summaries can still be shown when they introduce additional Linear ticket context
 - Commit discovery must list all branches. The GitHub `refs` order `TAG_COMMIT_DATE` does not sort branches by commit date, so you cannot stop at the first old branch
-- The per-branch commit queries run in parallel, in batches of 8. Each job writes only its own payload file. Merge the payloads into `commits.json` one at a time after the `wait`, because that merge is a read-modify-write step
+- The per-PR and per-branch GitHub calls run in parallel through `start_background_job`, in batches of 8. Each job writes only its own payload file. Merge the payloads into the result files one at a time after the `wait`, because that merge is a read-modify-write step
 
 #### Agent Activity Hook
 
-- `agent-activity/agent-activity-hook.sh` is a Claude Code and Codex hook. The report reads its database only to choose the branches for commit discovery. Both scripts depend on the `events` table, its generated `ts`, `repo` and `branch` columns and the `touched` array in `raw`, so keep them in step
-- The report decides between the database and the full GitHub branch scan for each repository, from the events of that repository in the exact report range. Do not decide it for all repositories at once: an event of another repository, or a `SessionStart` outside a repository, would then turn off the scan where the database has no data. Do not use the branch window (one day wider on each side) to decide it either: an event of the next day would turn off the scan for a day that the database does not cover
+- `agent-activity/agent-activity-hook.sh` is a Claude Code and Codex hook. The report reads its database to find the created PRs, the merged PRs and the branches for commit discovery. Both scripts depend on the `events` table, its generated `ts`, `repo` and `branch` columns, and the `touched` array, the `input.command` and the `output` in `raw`, so keep them in step
+- The report decides between the database and GitHub search with the full branch scan for each repository, from the events of that repository in the exact report range. Do not decide it for all repositories at once: an event of another repository, or a `SessionStart` outside a repository, would then turn off the scan where the database has no data. Do not use the branch window (one day wider on each side) to decide it either: an event of the next day would turn off the scan for a day that the database does not cover
 - The branch of the last step is not enough. A command can commit on a branch and leave it, or work in several repositories. The hook adds `touched`: for each directory of the command, the repository's current branch and its local branches with a commit newer than the command (`committerdate`). Refs are shared between worktrees, so this also finds a commit in a sibling worktree that the `cwd` rule below misses
 - `ts` is fixed-format UTC text. Compare it as text, not with `julianday(ts)`, so that SQLite can use the `events_ts` index
 - The activity tests create their database with the hook, so they also check the shared schema
@@ -64,7 +64,7 @@ The script underwent significant refactoring to add:
 - All variables must be properly quoted
 - Error messages should not expose sensitive information
 - The repository is public. Do not commit organization values: repository names, the Linear workspace, Slack links or colleague logins. They go in the git-ignored `.env`. Tests and docs use neutral values (`test/repo`, `example`, `otheruser`)
-- The test suite sets `REPORT_ENV_FILE=/dev/null`, its own `GITHUB_REPOS` and `LINEAR_WORKSPACE`, and an `AGENT_ACTIVITY_DB` that does not exist, so the developer's `.env` and activity database do not change test results. When you add a required setting, export a test value for it at the top of `test-github-daily-report.sh`
+- The test suite sets `REPORT_ENV_FILE=/dev/null`, its own `GITHUB_REPOS` and `LINEAR_WORKSPACE`, an `AGENT_ACTIVITY_DB` that does not exist and its own `GITHUB_USER_CACHE`, so the developer's `.env`, activity database and cached GitHub user do not change test results. When you add a required setting, export a test value for it at the top of `test-github-daily-report.sh`
 
 ## Truthfulness Framework
 
